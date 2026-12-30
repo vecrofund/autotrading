@@ -1,0 +1,15 @@
+V5.10.7.6 DIEGIMAS
+
+Pataisa tikrina užsidariusių žvakių ir indikatorių laiko sutapimą. Ji nekeičia
+atvirų pozicijų, DB_PATH, .env ar SQLite schemos. Botas lieka PAPER režime.
+
+Paketą diegti iš Terminalo:
+  bash install_v51076.sh /kelias/iki/V5_10_7_6_CANDLE_FRESHNESS_PATCH.zip
+
+Diegimo skriptas sustabdo aktyvų user servisą, nukopijuoja dabartinę versiją į
+naują versijos katalogą, įrašo pataisytus failus, patikrina Python ir shell
+sintaksę, perjungia current symlink ir paleidžia servisą. Nepavykus paleisti,
+current automatiškai grąžinamas į ankstesnę versiją.
+
+Rankinis grąžinimas:
+  bash rollback_v51076.sh

@@ -1,0 +1,14 @@
+Validation notes
+
+- Python syntax compilation passed for ai_paper_trader.py, indicators.py,
+  dashboard.py, and mtf_snapshot_store.py.
+- Bash syntax validation passed for install_v51076.sh and rollback_v51076.sh.
+- Historical database audit found 5 stale OK MTF feature snapshots in 14,526
+  snapshots: their stored feature candle was older than the newest closed raw
+  candle. All 5 had gate_passed=0, so no known entry was opened from them.
+- The correction was reproduced by inspecting persisted 1h/4h bars and the
+  shared indicator code: a blanket dropna across optional indicators could
+  remove otherwise valid latest bars. Runtime package import/backtest was not
+  available in this sandbox because pandas is not installed here.
+- No database rows were modified by this patch build. Installing only switches
+  the active application version; the persistent database and .env remain as-is.

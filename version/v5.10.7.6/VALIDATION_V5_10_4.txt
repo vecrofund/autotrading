@@ -1,0 +1,14 @@
+Validation performed:
+- Python compile: PASS
+- Inline JavaScript node --check: PASS
+- Static HTML/DOM structure checks: PASS
+- Unified analysis table container: PASS
+- Old standalone LENS summary/log tables removed: PASS
+- AI-page trade timeline panel removed: PASS
+- Shared symbol analysis panel retained: PASS
+- Trade intelligence panel retained: PASS
+- Monthly ROI distinction and diagnostic trade-ROI sum present: PASS
+
+Environment limitation:
+- Flask is not installed in the packaging sandbox, so local Flask route/browser E2E rendering was not run.
+- No Bybit API requests or trading orders were sent.

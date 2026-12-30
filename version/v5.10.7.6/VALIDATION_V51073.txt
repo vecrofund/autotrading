@@ -1,0 +1,89 @@
+V5.10.7.3 — AUDIT / VALIDATION RECORD
+======================================
+
+Source archive: user-uploaded v5.10.7.2(2).zip
+Source version: 5.10.7.2
+Release version: 5.10.7.3
+Scope: shared Bybit crypto-only instrument classifier + Dashboard market/ticker data safety.
+Trading entry/exit thresholds are unchanged.
+
+CODE REVIEW FINDINGS FIXED
+--------------------------
+1. Dashboard instruments-info request used `settleCoin=USDT`.
+   Bybit documentation defines settleCoin as a response property, not a
+   request parameter. Removed it. `quoteCoin` and `settleCoin` are checked
+   on each returned instrument.
+2. Dashboard used a static NON_CRYPTO_BASES denylist. Removed it because
+   base tickers can collide between listed equities and legitimate crypto.
+3. Bot and Dashboard had separate Bybit market classifiers. Added
+   bybit_instrument_filter.py and wired both paths to it.
+4. Dashboard asset refresh could replace the list using the weaker static
+   classifier and had no shared cursor/response validation. It now builds a
+   complete local replacement, checks API result/metadata/cursor, and swaps
+   cache only after full success.
+5. Dashboard Last/Mark ticker cache directly cast all received values to float.
+   Added finite-positive checks and atomic cache replacement. The ticker path
+   intentionally still loads all valid `linear` instruments, not only crypto,
+   so prices for legacy open positions remain available.
+
+REVIEW / COUNTER-REVIEW DECISIONS
+---------------------------------
+- Use Bybit instrument metadata, not ticker-name lists, to identify TradFi.
+  Counterpoint: stricter fields could block unknown symbols. Resolution:
+  missing/null symbolType, marketRegion or underlyingTicker fails closed;
+  official instrument response documents these fields and empty string means
+  not applicable.
+- Keep the new-entry universe crypto-only, but keep the price cache all-linear.
+  This prevents new TradFi entries while preserving management/closure pricing
+  for old positions.
+- Do not relax LENS or SHORT RSI thresholds on the basis of 0 accepted
+  candidates in one incomplete scan. Rejected-candidate forward outcomes must
+  be measured first.
+- This is an adversarial code review within this session. No separate external
+  AI model was executed; no claim of external model consensus is made.
+
+AUTOMATED TEST RESULTS
+----------------------
+Python compile: PASS (16 .py files)
+Bot --self-test: PASS
+test_bybit_instrument_filter.py: PASS (10/10)
+test_v5107_regression.py: PASS (6/6)
+test_v51071_reviewed.py: PASS (41/41)
+test_dashboard_version.py: PASS (10/10)
+Total explicit unittest cases: 67/67 PASS
+Installer bash -n: PASS
+Rollback bash -n: PASS
+Isolated installer simulation (inactive service, fake HOME): PASS
+Manual rollback simulation: PASS
+Uploaded PAPER SQLite DB `PRAGMA integrity_check`: ok
+ZIP CRC test: PASS
+
+Dashboard Flask tests were executed in a folder named v5.10.7.3 using
+Flask 3.1.3 and Werkzeug 3.1.9 extracted from the uploaded venv. The user's
+own .venv is used by the installer to rerun all tests before activating build.
+
+DATABASE SNAPSHOT FACTS
+-----------------------
+Uploaded DB:
+- integrity_check: ok
+- market_mtf_candles: 564,776 rows
+- market_mtf_decision_snapshots: 9,696 rows
+- 5.10.7.1 snapshots: 108 rows / 36 symbols / 3 timeframes per symbol /
+  0 gate_passed in the captured pass.
+- scan status at archive capture: 40/347 symbols (11.5%), pass 1 not complete,
+  3/8 open positions; this is only an archive-time snapshot.
+- 253 historical closed trades across multiple builds: -2.2035 USDT net,
+  113 wins / 140 losses (44.7% WR). This mixed-version result cannot be
+  attributed to V5.10.7.2 or V5.10.7.3.
+
+NOT VERIFIED
+------------
+- No live Bybit public API request was performed from this environment.
+  API contract was checked against official documentation and with mocked
+  instrument/ticker responses.
+- No live or testnet order was sent.
+- New release has not been installed on the user's Lenovo. The installer will
+  run these tests and the DB integrity check there before switching current.
+- No changes to strategy profitability parameters.
+- Compile process emits an unrelated artifact_tool spreadsheet warmup warning
+  to stderr in this environment, but compile and all test processes exit 0.
