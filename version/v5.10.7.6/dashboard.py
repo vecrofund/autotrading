@@ -1327,6 +1327,82 @@ def market_analysis_api(symbol):
             con.close()
 
 
+def _stored_entry_lens_analysis(entry_analysis, symbol, entry_ts):
+    """Build the Trade Details view from the immutable Lens packet saved at entry."""
+    if not isinstance(entry_analysis, dict):
+        return None
+    reviews = entry_analysis.get("lens_reviews")
+    if not isinstance(reviews, list):
+        return None
+
+    directions = {
+        "LONG": {"passed": 0, "evaluated": 0, "filters": []},
+        "SHORT": {"passed": 0, "evaluated": 0, "filters": []},
+    }
+    timeframes = {}
+    candle_ts = None
+    for review in reviews:
+        if not isinstance(review, dict):
+            continue
+        direction = str(review.get("direction") or "").strip().upper()
+        if direction not in directions:
+            continue
+        key = str(review.get("lens_key") or "")
+        metrics = review.get("metrics")
+        metrics = metrics if isinstance(metrics, dict) else {}
+        checks = review.get("checks")
+        checks = checks if isinstance(checks, dict) else {}
+        if not timeframes and isinstance(metrics.get("timeframes"), dict):
+            timeframes = metrics["timeframes"]
+        candle_ts = candle_ts or review.get("candle_ts")
+        passed = review.get("passed") is True or (
+            type(review.get("passed")) is int and review.get("passed") == 1
+        )
+        item = {
+            "key": key,
+            "name": strategy_forward.STRATEGY_NAMES.get(key, key),
+            "passed": passed,
+            "score": float(review.get("score") or 0.0),
+            "reason": str(review.get("reason") or ""),
+            "checks": checks,
+            "metrics": metrics,
+        }
+        directions[direction]["filters"].append(item)
+        directions[direction]["evaluated"] += 1
+        directions[direction]["passed"] += int(passed)
+
+    if not any(direction["evaluated"] for direction in directions.values()):
+        return None
+
+    legacy_keys = {
+        "LENS_TREND_ALIGNMENT", "LENS_MOMENTUM_VOLUME", "LENS_PULLBACK_ENTRY",
+        "LENS_BREAKOUT_CONFIRMATION", "LENS_EXHAUSTION_GUARD",
+    }
+    lens2_keys = set(trade_intelligence.LENS_KEYS)
+    key_sets = {
+        direction: [item["key"] for item in value["filters"]]
+        for direction, value in directions.items()
+    }
+    if all(len(keys) == len(lens2_keys) and set(keys) == lens2_keys
+           for keys in key_sets.values()):
+        lens_version = "2.0"
+    elif all(len(keys) == len(legacy_keys) and set(keys) == legacy_keys
+             for keys in key_sets.values()):
+        lens_version = "1.0"
+    else:
+        lens_version = "INCOMPLETE"
+
+    return {
+        "available": True,
+        "symbol": str(symbol or entry_analysis.get("symbol") or "").upper(),
+        "candle_ts": candle_ts or entry_ts,
+        "timeframes": timeframes,
+        "directions": directions,
+        "lens_version": lens_version,
+        "source": "entry_analysis_json",
+    }
+
+
 @app.route("/api/analysis/intelligence")
 def analysis_intelligence_api():
     con = None
@@ -1981,6 +2057,9 @@ def trade_details(trade_id):
             t["entry_analysis"] = json.loads(t.get("entry_analysis_json") or "{}")
         except Exception:
             t["entry_analysis"] = {}
+        t["entry_lens_analysis"] = _stored_entry_lens_analysis(
+            t["entry_analysis"], t.get("symbol"), t.get("entry_ts")
+        )
         start_ts, end_ts = str(t.get("entry_ts") or ""), str(t.get("exit_ts") or "")
         if not end_ts:
             end_ts = datetime.now(timezone.utc).isoformat()
@@ -2130,6 +2209,9 @@ def position_details(symbol):
             trade["entry_analysis"] = json.loads(trade.get("entry_analysis_json") or "{}")
         except Exception:
             trade["entry_analysis"] = {}
+        trade["entry_lens_analysis"] = _stored_entry_lens_analysis(
+            trade["entry_analysis"], trade.get("symbol"), trade.get("entry_ts")
+        )
         return jsonify(ok=True,trade=trade,decisions=decisions,snapshots=snapshots)
     except Exception as e:
         return jsonify(ok=False,error=str(e)),500
@@ -4868,13 +4950,28 @@ function renderSharedMarketAnalysis(bundle,mode='LATEST'){
  }).join('');
  const decisionHtml=dec?`<details class="shared-analysis-extra"><summary><b>AI / LOCAL sprendimas</b><span>${strategyEsc(dec.action||'—')} · ${dec.confidence===null||dec.confidence===undefined?'—':fmt(Number(dec.confidence)*100,0)+'%'} · ${strategyEsc(strategyDate(dec.ts)||'')}</span></summary><div class="shared-analysis-decision">${strategyEsc(dec.reason||'Sprendimo paaiškinimas neišsaugotas.')}</div></details>`:'';
  const snapshotHtml=snap?`<details class="shared-analysis-extra"><summary><b>Rinkos snapshot</b><span>${strategyEsc(strategyDate(snap.ts)||'—')} · ${fmt(snap.price,6)}</span></summary><div class="shared-analysis-decision">RSI ${fmt(snap.rsi)} · ADX ${fmt(snap.adx)} · MACD ${fmt(snap.macd_hist,5)} · ATR ${fmt(snap.atr,6)} · Volume ${fmt(snap.volume_ratio,2)}x<br>${strategyEsc(snap.gate_reason||snap.rationale||'')}</div></details>`:'';
- return `<div class="shared-analysis-panel"><div class="shared-analysis-meta"><b>${strategyEsc(a.symbol||bundle.symbol||'—')}</b><span>${mode==='ENTRY'?'Analizė sandorio atidarymo metu':'Naujausia išsaugota analizė'} · ${strategyEsc(strategyDate(a.candle_ts)||'—')}</span><span>LONG ${Number(dirs.LONG?.passed||0)}/${Number(dirs.LONG?.evaluated||15)} · SHORT ${Number(dirs.SHORT?.passed||0)}/${Number(dirs.SHORT?.evaluated||15)}</span></div><div class="shared-analysis-tf">${timeCards}</div><div class="shared-analysis-directions">${directionCards}</div>${decisionHtml}${snapshotHtml}</div>`;
+ const lensNotice=a.lens_version==='1.0'
+  ?'<div class="shared-analysis-decision">Išsaugotas Lens 1.0 įėjimo įvertinimas: po 5 filtrus kiekvienai krypčiai. Lens 2.0 įėjimo metu nebuvo įvertintas (0/15 išsaugotų), todėl jo rezultatų nepriskiriame atgaline data.</div>'
+  :a.lens_version==='INCOMPLETE'
+   ?'<div class="shared-analysis-decision">Įėjimo Lens paketas nepilnas. Rodomi tik faktiškai išsaugoti filtrai; trūkstami filtrai nelaikomi įvertintais.</div>':'';
+ const versionLabel=a.lens_version?` · Lens ${strategyEsc(a.lens_version)}`:'';
+ return `<div class="shared-analysis-panel"><div class="shared-analysis-meta"><b>${strategyEsc(a.symbol||bundle.symbol||'—')}</b><span>${mode==='ENTRY'?'Analizė sandorio atidarymo metu':'Naujausia išsaugota analizė'}${versionLabel} · ${strategyEsc(strategyDate(a.candle_ts)||'—')}</span><span>LONG ${Number(dirs.LONG?.passed||0)}/${Number(dirs.LONG?.evaluated??15)} · SHORT ${Number(dirs.SHORT?.passed||0)}/${Number(dirs.SHORT?.evaluated??15)}</span></div>${lensNotice}<div class="shared-analysis-tf">${timeCards}</div><div class="shared-analysis-directions">${directionCards}</div>${decisionHtml}${snapshotHtml}</div>`;
 }
 async function loadSharedMarketAnalysis(symbol,atTs,targetId,mode='LATEST'){
  const target=document.getElementById(targetId);if(!target)return;
  const sym=String(symbol||'').trim().toUpperCase();if(!sym){target.innerHTML='<div class="muted">Pasirink valiutą.</div>';return;}
  target.innerHTML='<div class="muted">Kraunama bendra 15m / 1h / 4h analizė…</div>';
- try{const url='/api/market-analysis/'+encodeURIComponent(sym)+(atTs?'?at='+encodeURIComponent(atTs):'');const response=await fetch(url,{cache:'no-store'});const bundle=await response.json();if(!response.ok||bundle.ok!==true)throw new Error(bundle.error||`HTTP ${response.status}`);target.innerHTML=renderSharedMarketAnalysis(bundle,mode);const fold=target.closest('details'),label=fold?.querySelector('[data-analysis-fold-label]'),a=bundle.analysis||{},dirs=a.directions||{};if(label&&a.available)label.textContent=`${sym} · 15m / 1h / 4h · LONG ${Number(dirs.LONG?.passed||0)}/${Number(dirs.LONG?.evaluated||15)} · SHORT ${Number(dirs.SHORT?.passed||0)}/${Number(dirs.SHORT?.evaluated||15)}`;return bundle;}catch(error){target.innerHTML=`<div class="negative">Analizės nepavyko gauti: ${strategyEsc(error.message)}</div>`;const fold=target.closest('details'),label=fold?.querySelector('[data-analysis-fold-label]');if(label)label.textContent=`${sym} · analizės nepavyko gauti`;return null;}
+ try{const url='/api/market-analysis/'+encodeURIComponent(sym)+(atTs?'?at='+encodeURIComponent(atTs):'');const response=await fetch(url,{cache:'no-store'});const bundle=await response.json();if(!response.ok||bundle.ok!==true)throw new Error(bundle.error||`HTTP ${response.status}`);target.innerHTML=renderSharedMarketAnalysis(bundle,mode);const fold=target.closest('details'),label=fold?.querySelector('[data-analysis-fold-label]'),a=bundle.analysis||{},dirs=a.directions||{};if(label&&a.available)label.textContent=`${sym} · 15m / 1h / 4h · LONG ${Number(dirs.LONG?.passed||0)}/${Number(dirs.LONG?.evaluated??15)} · SHORT ${Number(dirs.SHORT?.passed||0)}/${Number(dirs.SHORT?.evaluated??15)}`;return bundle;}catch(error){target.innerHTML=`<div class="negative">Analizės nepavyko gauti: ${strategyEsc(error.message)}</div>`;const fold=target.closest('details'),label=fold?.querySelector('[data-analysis-fold-label]');if(label)label.textContent=`${sym} · analizės nepavyko gauti`;return null;}
+}
+function loadTradeEntryAnalysis(trade){
+ const a=trade?.entry_lens_analysis;
+ const target=document.getElementById('tdSharedMarketAnalysis');
+ if(!a?.available||!target)return loadSharedMarketAnalysis(trade.symbol,trade.entry_ts,'tdSharedMarketAnalysis','ENTRY');
+ const bundle={symbol:trade.symbol,analysis:a};
+ target.innerHTML=renderSharedMarketAnalysis(bundle,'ENTRY');
+ const label=target.closest('details')?.querySelector('[data-analysis-fold-label]'),dirs=a.directions||{};
+ if(label)label.textContent=`${trade.symbol} · Lens ${a.lens_version||'?' } · LONG ${Number(dirs.LONG?.passed||0)}/${Number(dirs.LONG?.evaluated??15)} · SHORT ${Number(dirs.SHORT?.passed||0)}/${Number(dirs.SHORT?.evaluated??15)}`;
+ return bundle;
 }
 async function openSharedMarketAnalysis(symbol){
  const sym=String(symbol||'').toUpperCase();if(!sym)return;selectedMarketAnalysisSymbol=sym;
@@ -5533,7 +5630,7 @@ async function openTradeDetails(id,isOpen=false){
   const res=await fetch(isOpen?('/api/position-details/'+encodeURIComponent(id)):('/api/trade/'+encodeURIComponent(id)));const d=await res.json();if(!res.ok||!d.ok)throw new Error(d.error||'Nepavyko gauti sandorio');
   const t=d.trade,dir=String(t.direction||'LONG').toUpperCase(),fmt=n=>Number(n||0).toLocaleString('en-US',{maximumFractionDigits:10});
   // The same canonical analysis bundle is used by Dashboard Live Analysis and the AI Analysis page.
-  loadSharedMarketAnalysis(t.symbol,t.entry_ts,'tdSharedMarketAnalysis','ENTRY');
+  loadTradeEntryAnalysis(t);
   // Recover cleared TP from decision history and use its persisted activation timestamp.
   const decisions=d.decisions||[];
   const tpEvent=decisions.find(x=>/TP reached/i.test(String(x.reason||'')));
