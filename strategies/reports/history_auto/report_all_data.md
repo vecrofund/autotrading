@@ -1,9 +1,9 @@
 # PAPER Strategy Lab v1.3 – strategijų palyginimas
 
 - DB: `/home/aurimas/autotrading/version/v5.10.7.3/paper_trading.sqlite3`
-- Snapshot įrašai: 449,306; simboliai: 717
-- DB laikotarpis UTC: 2026-12-18T14:51:15.856946+00:00 – 2027-01-02T13:17:37.285630+00:00
-- Atrinkti BUY/SELL kandidatai: 11,452; data: visa DB istorija (Europe/Vilnius)
+- Snapshot įrašai: 451,333; simboliai: 717
+- DB laikotarpis UTC: 2026-12-18T14:51:15.856946+00:00 – 2027-01-02T15:15:41.754945+00:00
+- Atrinkti BUY/SELL kandidatai: 11,628; data: visa DB istorija (Europe/Vilnius)
 - Forward horizontas: 4h; cooldown: 60 min.; leverage: 10×; MARGIN: 3% Equity = 7.50 USDT, kai Equity=250 USDT.
 - Stopas: 1.8 ATR; max stopo filtras: 7% kainos; komisinių prielaida: 0.055% kiekvienai pusei.
 
@@ -13,11 +13,11 @@
 
 | Strategija | Signalai | Galioja | TP | SL | WideSL | Nepilni | WR | Vid. net ROI | PF | P/L USDT |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| CURRENT_GATE | 358 | 175 | 34 | 141 | 13 | 168 | 19.43% | -4.31% | 0.64 | -56.53 |
+| CURRENT_GATE | 360 | 175 | 34 | 141 | 13 | 169 | 19.43% | -4.31% | 0.64 | -56.53 |
 | CURRENT_GATE_NO_CHASE | 276 | 137 | 31 | 106 | 9 | 129 | 22.63% | -3.05% | 0.74 | -31.34 |
-| SHORT_CONTINUATION_BASE | 570 | 225 | 24 | 201 | 3 | 341 | 10.67% | -7.29% | 0.36 | -122.95 |
-| SHORT_CONTINUATION_30_12 | 367 | 154 | 19 | 135 | 1 | 211 | 12.34% | -6.64% | 0.42 | -76.69 |
-| SHORT_CONTINUATION_35_12 | 233 | 89 | 15 | 74 | 1 | 142 | 16.85% | -5.41% | 0.55 | -36.08 |
+| SHORT_CONTINUATION_BASE | 589 | 227 | 24 | 203 | 3 | 355 | 10.57% | -7.34% | 0.36 | -124.90 |
+| SHORT_CONTINUATION_30_12 | 383 | 156 | 19 | 137 | 1 | 223 | 12.18% | -6.72% | 0.41 | -78.63 |
+| SHORT_CONTINUATION_35_12 | 242 | 90 | 15 | 75 | 1 | 148 | 16.67% | -5.49% | 0.54 | -37.07 |
 | SHORT_MIXED_CONTINUATION | 0 | 0 | 0 | 0 | 0 | 0 | — | — | — | — |
 | SHORT_OVERSOLD_BREAKDOWN | 0 | 0 | 0 | 0 | 0 | 0 | — | — | — | — |
 | SHORT_OVERSOLD_BREAKDOWN_EXTENDED | 66 | 20 | 6 | 14 | 0 | 46 | 30.00% | -1.77% | 0.87 | -2.66 |
@@ -26,12 +26,12 @@
 | LONG_FILTER_E_VOLUME_ADX | 81 | 40 | 15 | 25 | 1 | 39 | 37.50% | 2.00% | 1.16 | 6.01 |
 | LONG_FILTER_H_ALL_THREE | 67 | 30 | 10 | 20 | 0 | 36 | 33.33% | 2.81% | 1.28 | 6.31 |
 | LONG_NO_CHASE_VOLUME_12 | 95 | 53 | 17 | 36 | 0 | 41 | 32.08% | -0.35% | 0.97 | -1.39 |
-| LENS_TREND_ALIGNMENT | 3184 | 1523 | 249 | 1274 | 3 | 1651 | 16.35% | -5.58% | 0.53 | -637.17 |
-| LENS_MOMENTUM_VOLUME | 1211 | 639 | 140 | 499 | 1 | 565 | 21.91% | -3.32% | 0.72 | -159.29 |
-| LENS_PULLBACK_ENTRY | 884 | 436 | 69 | 367 | 1 | 442 | 15.83% | -6.08% | 0.50 | -198.86 |
-| LENS_BREAKOUT_CONFIRMATION | 1243 | 659 | 132 | 527 | 2 | 580 | 20.03% | -3.55% | 0.69 | -175.34 |
-| LENS_EXHAUSTION_GUARD | 2099 | 1013 | 173 | 840 | 2 | 1078 | 17.08% | -5.42% | 0.55 | -411.97 |
-| LONG_CONFIRMATION | 1134 | 588 | 118 | 470 | 0 | 539 | 20.07% | -4.54% | 0.63 | -200.42 |
+| LENS_TREND_ALIGNMENT | 3214 | 1526 | 251 | 1275 | 3 | 1674 | 16.45% | -5.52% | 0.54 | -632.29 |
+| LENS_MOMENTUM_VOLUME | 1222 | 641 | 141 | 500 | 1 | 574 | 22.00% | -3.27% | 0.72 | -157.33 |
+| LENS_PULLBACK_ENTRY | 890 | 437 | 70 | 367 | 1 | 449 | 16.02% | -5.98% | 0.51 | -195.94 |
+| LENS_BREAKOUT_CONFIRMATION | 1260 | 659 | 132 | 527 | 2 | 596 | 20.03% | -3.55% | 0.69 | -175.34 |
+| LENS_EXHAUSTION_GUARD | 2114 | 1016 | 175 | 841 | 2 | 1090 | 17.22% | -5.34% | 0.56 | -407.10 |
+| LONG_CONFIRMATION | 1135 | 590 | 120 | 470 | 0 | 538 | 20.34% | -4.40% | 0.64 | -194.59 |
 | LONG_MIXED_BREAKOUT_SIMPLE | 0 | 0 | 0 | 0 | 0 | 0 | — | — | — | — |
 | LONG_MIXED_BREAKOUT_RETEST | 0 | 0 | 0 | 0 | 0 | 0 | — | — | — | — |
 
@@ -39,11 +39,11 @@
 
 | Strategija | Signalai | Galioja | TP | SL | WideSL | Nepilni | WR | Vid. net ROI | PF | P/L USDT |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| CURRENT_GATE | 358 | 151 | 9 | 142 | 13 | 192 | 5.96% | -9.26% | 0.34 | -104.82 |
+| CURRENT_GATE | 360 | 151 | 9 | 142 | 13 | 193 | 5.96% | -9.26% | 0.34 | -104.82 |
 | CURRENT_GATE_NO_CHASE | 276 | 117 | 10 | 107 | 9 | 149 | 8.55% | -7.40% | 0.48 | -64.96 |
-| SHORT_CONTINUATION_BASE | 570 | 208 | 4 | 204 | 3 | 358 | 1.92% | -11.31% | 0.12 | -176.44 |
-| SHORT_CONTINUATION_30_12 | 367 | 140 | 3 | 137 | 1 | 225 | 2.14% | -11.35% | 0.13 | -119.20 |
-| SHORT_CONTINUATION_35_12 | 233 | 77 | 2 | 75 | 1 | 154 | 2.60% | -12.21% | 0.14 | -70.50 |
+| SHORT_CONTINUATION_BASE | 589 | 210 | 4 | 206 | 3 | 372 | 1.90% | -11.33% | 0.12 | -178.39 |
+| SHORT_CONTINUATION_30_12 | 383 | 142 | 3 | 139 | 1 | 237 | 2.11% | -11.38% | 0.13 | -121.15 |
+| SHORT_CONTINUATION_35_12 | 242 | 78 | 2 | 76 | 1 | 160 | 2.56% | -12.22% | 0.14 | -71.48 |
 | SHORT_MIXED_CONTINUATION | 0 | 0 | 0 | 0 | 0 | 0 | — | — | — | — |
 | SHORT_OVERSOLD_BREAKDOWN | 0 | 0 | 0 | 0 | 0 | 0 | — | — | — | — |
 | SHORT_OVERSOLD_BREAKDOWN_EXTENDED | 66 | 16 | 2 | 14 | 0 | 50 | 12.50% | -6.94% | 0.59 | -8.33 |
@@ -52,12 +52,12 @@
 | LONG_FILTER_E_VOLUME_ADX | 81 | 30 | 5 | 25 | 1 | 49 | 16.67% | -3.63% | 0.78 | -8.17 |
 | LONG_FILTER_H_ALL_THREE | 67 | 24 | 4 | 20 | 0 | 42 | 16.67% | 0.45% | 1.04 | 0.81 |
 | LONG_NO_CHASE_VOLUME_12 | 95 | 42 | 6 | 36 | 0 | 52 | 14.29% | -4.91% | 0.70 | -15.48 |
-| LENS_TREND_ALIGNMENT | 3184 | 1354 | 72 | 1282 | 3 | 1820 | 5.32% | -9.49% | 0.31 | -963.87 |
-| LENS_MOMENTUM_VOLUME | 1211 | 544 | 40 | 504 | 1 | 660 | 7.35% | -8.52% | 0.41 | -347.50 |
-| LENS_PULLBACK_ENTRY | 884 | 393 | 24 | 369 | 1 | 485 | 6.11% | -8.98% | 0.35 | -264.83 |
-| LENS_BREAKOUT_CONFIRMATION | 1243 | 570 | 34 | 536 | 2 | 669 | 5.96% | -8.85% | 0.35 | -378.46 |
-| LENS_EXHAUSTION_GUARD | 2099 | 895 | 51 | 844 | 2 | 1196 | 5.70% | -9.37% | 0.32 | -628.64 |
-| LONG_CONFIRMATION | 1134 | 512 | 38 | 474 | 0 | 615 | 7.42% | -8.64% | 0.40 | -331.91 |
+| LENS_TREND_ALIGNMENT | 3214 | 1356 | 73 | 1283 | 3 | 1844 | 5.38% | -9.43% | 0.31 | -958.91 |
+| LENS_MOMENTUM_VOLUME | 1222 | 546 | 41 | 505 | 1 | 669 | 7.51% | -8.37% | 0.41 | -342.55 |
+| LENS_PULLBACK_ENTRY | 890 | 394 | 25 | 369 | 1 | 492 | 6.35% | -8.76% | 0.36 | -258.91 |
+| LENS_BREAKOUT_CONFIRMATION | 1260 | 570 | 34 | 536 | 2 | 685 | 5.96% | -8.85% | 0.35 | -378.46 |
+| LENS_EXHAUSTION_GUARD | 2114 | 897 | 52 | 845 | 2 | 1209 | 5.80% | -9.27% | 0.33 | -623.68 |
+| LONG_CONFIRMATION | 1135 | 513 | 39 | 474 | 0 | 615 | 7.60% | -8.47% | 0.41 | -326.00 |
 | LONG_MIXED_BREAKOUT_SIMPLE | 0 | 0 | 0 | 0 | 0 | 0 | — | — | — | — |
 | LONG_MIXED_BREAKOUT_RETEST | 0 | 0 | 0 | 0 | 0 | 0 | — | — | — | — |
 
@@ -65,11 +65,11 @@
 
 | Strategija | Signalai | Galioja | TP | SL | WideSL | Nepilni | WR | Vid. net ROI | PF | P/L USDT |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| CURRENT_GATE | 358 | 146 | 4 | 142 | 13 | 197 | 2.74% | -10.90% | 0.24 | -119.41 |
+| CURRENT_GATE | 360 | 146 | 4 | 142 | 13 | 198 | 2.74% | -10.90% | 0.24 | -119.41 |
 | CURRENT_GATE_NO_CHASE | 276 | 111 | 4 | 107 | 9 | 155 | 3.60% | -10.27% | 0.31 | -85.47 |
-| SHORT_CONTINUATION_BASE | 570 | 205 | 1 | 204 | 3 | 361 | 0.49% | -12.39% | 0.05 | -190.45 |
-| SHORT_CONTINUATION_30_12 | 367 | 138 | 1 | 137 | 1 | 227 | 0.72% | -12.30% | 0.07 | -127.29 |
-| SHORT_CONTINUATION_35_12 | 233 | 75 | 0 | 75 | 1 | 156 | 0.00% | -14.64% | 0.00 | -82.33 |
+| SHORT_CONTINUATION_BASE | 589 | 207 | 1 | 206 | 3 | 375 | 0.48% | -12.39% | 0.05 | -192.40 |
+| SHORT_CONTINUATION_30_12 | 383 | 140 | 1 | 139 | 1 | 239 | 0.71% | -12.31% | 0.07 | -129.24 |
+| SHORT_CONTINUATION_35_12 | 242 | 76 | 0 | 76 | 1 | 162 | 0.00% | -14.62% | 0.00 | -83.32 |
 | SHORT_MIXED_CONTINUATION | 0 | 0 | 0 | 0 | 0 | 0 | — | — | — | — |
 | SHORT_OVERSOLD_BREAKDOWN | 0 | 0 | 0 | 0 | 0 | 0 | — | — | — | — |
 | SHORT_OVERSOLD_BREAKDOWN_EXTENDED | 66 | 14 | 0 | 14 | 0 | 52 | 0.00% | -19.20% | 0.00 | -20.16 |
@@ -78,12 +78,12 @@
 | LONG_FILTER_E_VOLUME_ADX | 81 | 28 | 3 | 25 | 1 | 51 | 10.71% | -4.17% | 0.77 | -8.75 |
 | LONG_FILTER_H_ALL_THREE | 67 | 22 | 2 | 20 | 0 | 44 | 9.09% | -2.14% | 0.85 | -3.53 |
 | LONG_NO_CHASE_VOLUME_12 | 95 | 39 | 3 | 36 | 0 | 55 | 7.69% | -7.51% | 0.57 | -21.98 |
-| LENS_TREND_ALIGNMENT | 3184 | 1308 | 22 | 1286 | 3 | 1866 | 1.68% | -12.11% | 0.15 | -1188.04 |
-| LENS_MOMENTUM_VOLUME | 1211 | 519 | 14 | 505 | 1 | 685 | 2.70% | -11.63% | 0.23 | -452.70 |
-| LENS_PULLBACK_ENTRY | 884 | 380 | 10 | 370 | 1 | 498 | 2.63% | -11.00% | 0.24 | -313.55 |
-| LENS_BREAKOUT_CONFIRMATION | 1243 | 553 | 13 | 540 | 2 | 686 | 2.35% | -11.24% | 0.21 | -466.03 |
-| LENS_EXHAUSTION_GUARD | 2099 | 863 | 17 | 846 | 2 | 1228 | 1.97% | -11.92% | 0.18 | -771.75 |
-| LONG_CONFIRMATION | 1134 | 485 | 11 | 474 | 0 | 642 | 2.27% | -12.38% | 0.19 | -450.44 |
+| LENS_TREND_ALIGNMENT | 3214 | 1309 | 22 | 1287 | 3 | 1891 | 1.68% | -12.11% | 0.15 | -1189.01 |
+| LENS_MOMENTUM_VOLUME | 1222 | 520 | 14 | 506 | 1 | 695 | 2.69% | -11.63% | 0.23 | -453.66 |
+| LENS_PULLBACK_ENTRY | 890 | 380 | 10 | 370 | 1 | 506 | 2.63% | -11.00% | 0.24 | -313.55 |
+| LENS_BREAKOUT_CONFIRMATION | 1260 | 553 | 13 | 540 | 2 | 702 | 2.35% | -11.24% | 0.21 | -466.03 |
+| LENS_EXHAUSTION_GUARD | 2114 | 864 | 17 | 847 | 2 | 1242 | 1.97% | -11.92% | 0.18 | -772.71 |
+| LONG_CONFIRMATION | 1135 | 485 | 11 | 474 | 0 | 643 | 2.27% | -12.38% | 0.19 | -450.44 |
 | LONG_MIXED_BREAKOUT_SIMPLE | 0 | 0 | 0 | 0 | 0 | 0 | — | — | — | — |
 | LONG_MIXED_BREAKOUT_RETEST | 0 | 0 | 0 | 0 | 0 | 0 | — | — | — | — |
 
@@ -92,11 +92,11 @@
 Ši lentelė papildomai modeliuoja pradinį 1,8 ATR stopą; pasiekus 2R, stopas perkeliamas į apytikslį komisinius padengiantį BE; po to trailing seka palankiausią kainą 1,5 dabartinio ATR atstumu.
 | Strategija | Signalai | Galioja | TP aktyvuotas | Pradinis SL | Trailing SL | Nepilni | WideSL | Vid. net ROI | PF | P/L USDT |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| CURRENT_GATE | 358 | 162 | 46 | 141 | 21 | 181 | 13 | -7.81% | 0.39 | -94.86 |
+| CURRENT_GATE | 360 | 162 | 46 | 141 | 21 | 182 | 13 | -7.81% | 0.39 | -94.86 |
 | CURRENT_GATE_NO_CHASE | 276 | 123 | 37 | 106 | 17 | 143 | 9 | -7.07% | 0.46 | -65.25 |
-| SHORT_CONTINUATION_BASE | 570 | 224 | 56 | 203 | 21 | 342 | 3 | -9.54% | 0.19 | -160.23 |
-| SHORT_CONTINUATION_30_12 | 367 | 151 | 37 | 136 | 15 | 214 | 1 | -9.08% | 0.24 | -102.79 |
-| SHORT_CONTINUATION_35_12 | 233 | 84 | 25 | 75 | 9 | 147 | 1 | -10.64% | 0.19 | -67.02 |
+| SHORT_CONTINUATION_BASE | 589 | 226 | 56 | 205 | 21 | 356 | 3 | -9.57% | 0.19 | -162.18 |
+| SHORT_CONTINUATION_30_12 | 383 | 153 | 37 | 138 | 15 | 226 | 1 | -9.13% | 0.23 | -104.74 |
+| SHORT_CONTINUATION_35_12 | 242 | 85 | 25 | 76 | 9 | 153 | 1 | -10.67% | 0.18 | -68.01 |
 | SHORT_MIXED_CONTINUATION | 0 | 0 | 0 | 0 | 0 | 0 | 0 | — | — | — |
 | SHORT_OVERSOLD_BREAKDOWN | 0 | 0 | 0 | 0 | 0 | 0 | 0 | — | — | — |
 | SHORT_OVERSOLD_BREAKDOWN_EXTENDED | 66 | 15 | 7 | 14 | 1 | 51 | 0 | -17.16% | 0.04 | -19.30 |
@@ -105,79 +105,79 @@
 | LONG_FILTER_E_VOLUME_ADX | 81 | 35 | 18 | 25 | 10 | 44 | 1 | -1.26% | 0.91 | -3.30 |
 | LONG_FILTER_H_ALL_THREE | 67 | 29 | 17 | 20 | 9 | 37 | 0 | -0.55% | 0.95 | -1.19 |
 | LONG_NO_CHASE_VOLUME_12 | 95 | 46 | 19 | 36 | 10 | 48 | 0 | -3.27% | 0.78 | -11.28 |
-| LENS_TREND_ALIGNMENT | 3184 | 1496 | 493 | 1273 | 223 | 1678 | 3 | -7.81% | 0.37 | -876.48 |
-| LENS_MOMENTUM_VOLUME | 1211 | 599 | 200 | 501 | 98 | 605 | 1 | -6.32% | 0.51 | -284.03 |
-| LENS_PULLBACK_ENTRY | 884 | 418 | 127 | 363 | 55 | 460 | 1 | -7.67% | 0.40 | -240.31 |
-| LENS_BREAKOUT_CONFIRMATION | 1243 | 645 | 244 | 528 | 117 | 594 | 2 | -6.52% | 0.45 | -315.23 |
-| LENS_EXHAUSTION_GUARD | 2099 | 981 | 308 | 838 | 143 | 1110 | 2 | -7.48% | 0.41 | -550.50 |
-| LONG_CONFIRMATION | 1134 | 570 | 185 | 468 | 102 | 557 | 0 | -5.96% | 0.54 | -254.98 |
+| LENS_TREND_ALIGNMENT | 3214 | 1498 | 496 | 1274 | 224 | 1702 | 3 | -7.77% | 0.37 | -872.51 |
+| LENS_MOMENTUM_VOLUME | 1222 | 601 | 201 | 502 | 99 | 614 | 1 | -6.21% | 0.52 | -280.06 |
+| LENS_PULLBACK_ENTRY | 890 | 419 | 128 | 363 | 56 | 467 | 1 | -7.49% | 0.42 | -235.37 |
+| LENS_BREAKOUT_CONFIRMATION | 1260 | 645 | 244 | 528 | 117 | 610 | 2 | -6.52% | 0.45 | -315.23 |
+| LENS_EXHAUSTION_GUARD | 2114 | 983 | 310 | 839 | 144 | 1123 | 2 | -7.41% | 0.41 | -546.52 |
+| LONG_CONFIRMATION | 1135 | 571 | 187 | 468 | 103 | 557 | 0 | -5.84% | 0.55 | -250.04 |
 | LONG_MIXED_BREAKOUT_SIMPLE | 0 | 0 | 0 | 0 | 0 | 0 | 0 | — | — | — |
 | LONG_MIXED_BREAKOUT_RETEST | 0 | 0 | 0 | 0 | 0 | 0 | 0 | — | — | — |
 
 ## Chronologinis Walk-Forward 60/20/20
 
-- Statusas: READY; laikotarpis: 2026-12-19T19:46:39.490381+00:00 – 2027-01-02T13:08:44.360775+00:00
-- Train pabaiga: 2026-12-28T04:33:11.056966+00:00; validation pabaiga: 2026-12-30T19:46:48.496516+00:00
+- Statusas: READY; laikotarpis: 2026-12-19T19:46:39.490381+00:00 – 2027-01-02T15:15:41.754945+00:00
+- Train pabaiga: 2026-12-28T05:48:29.695491+00:00; validation pabaiga: 2026-12-31T00:37:52.133121+00:00
 - Visos strategijų taisyklės šiame palyginime užfiksuotos. Holdout nenaudojamas parametrams derinti. Snapshot replay nėra tikslus OHLC backtestas.
 | Strategija | Segmentas | Signalai | Užbaigti | Censored | WR | Vid. net ROI | PF | P/L USDT |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| CURRENT_GATE | TRAIN | 272 | 122 | 135 | 13.93% | -5.94% | 0.50 | -54.35 |
-| CURRENT_GATE | VALIDATION | 77 | 35 | 42 | 11.43% | -12.60% | 0.18 | -33.07 |
-| CURRENT_GATE | HOLDOUT | 9 | 4 | 5 | 0.00% | -9.95% | 0.00 | -2.98 |
-| CURRENT_GATE_NO_CHASE | TRAIN | 197 | 85 | 102 | 16.47% | -3.89% | 0.67 | -24.77 |
-| CURRENT_GATE_NO_CHASE | VALIDATION | 71 | 33 | 38 | 9.09% | -13.35% | 0.17 | -33.04 |
-| CURRENT_GATE_NO_CHASE | HOLDOUT | 8 | 4 | 4 | 0.00% | -9.95% | 0.00 | -2.98 |
-| SHORT_CONTINUATION_BASE | TRAIN | 192 | 85 | 98 | 8.24% | -9.45% | 0.15 | -60.25 |
-| SHORT_CONTINUATION_BASE | VALIDATION | 212 | 87 | 125 | 11.49% | -9.66% | 0.16 | -63.04 |
-| SHORT_CONTINUATION_BASE | HOLDOUT | 166 | 49 | 117 | 8.16% | -9.15% | 0.31 | -33.64 |
-| SHORT_CONTINUATION_30_12 | TRAIN | 118 | 57 | 56 | 8.77% | -8.57% | 0.19 | -36.62 |
-| SHORT_CONTINUATION_30_12 | VALIDATION | 140 | 60 | 80 | 11.67% | -10.04% | 0.17 | -45.20 |
-| SHORT_CONTINUATION_30_12 | HOLDOUT | 109 | 32 | 77 | 9.38% | -7.69% | 0.43 | -18.46 |
-| SHORT_CONTINUATION_35_12 | TRAIN | 59 | 26 | 29 | 7.69% | -11.61% | 0.05 | -22.64 |
-| SHORT_CONTINUATION_35_12 | VALIDATION | 85 | 33 | 52 | 15.15% | -10.63% | 0.22 | -26.31 |
-| SHORT_CONTINUATION_35_12 | HOLDOUT | 89 | 23 | 66 | 8.70% | -9.02% | 0.30 | -15.56 |
+| CURRENT_GATE | TRAIN | 273 | 122 | 136 | 13.93% | -5.94% | 0.50 | -54.35 |
+| CURRENT_GATE | VALIDATION | 84 | 40 | 44 | 10.00% | -13.50% | 0.16 | -40.50 |
+| CURRENT_GATE | HOLDOUT | 3 | 0 | 2 | — | — | — | — |
+| CURRENT_GATE_NO_CHASE | TRAIN | 198 | 85 | 103 | 16.47% | -3.89% | 0.67 | -24.77 |
+| CURRENT_GATE_NO_CHASE | VALIDATION | 78 | 38 | 40 | 7.89% | -14.20% | 0.14 | -40.48 |
+| CURRENT_GATE_NO_CHASE | HOLDOUT | 0 | 0 | 0 | — | — | — | — |
+| SHORT_CONTINUATION_BASE | TRAIN | 200 | 85 | 111 | 8.24% | -9.45% | 0.15 | -60.25 |
+| SHORT_CONTINUATION_BASE | VALIDATION | 220 | 102 | 117 | 9.80% | -10.05% | 0.13 | -76.90 |
+| SHORT_CONTINUATION_BASE | HOLDOUT | 169 | 37 | 129 | 10.81% | -8.27% | 0.39 | -22.95 |
+| SHORT_CONTINUATION_30_12 | TRAIN | 124 | 57 | 65 | 8.77% | -8.57% | 0.19 | -36.62 |
+| SHORT_CONTINUATION_30_12 | VALIDATION | 143 | 69 | 74 | 10.14% | -10.27% | 0.15 | -53.17 |
+| SHORT_CONTINUATION_30_12 | HOLDOUT | 116 | 26 | 88 | 11.54% | -7.01% | 0.50 | -13.66 |
+| SHORT_CONTINUATION_35_12 | TRAIN | 64 | 26 | 36 | 7.69% | -11.61% | 0.05 | -22.64 |
+| SHORT_CONTINUATION_35_12 | VALIDATION | 86 | 39 | 47 | 12.82% | -10.80% | 0.19 | -31.59 |
+| SHORT_CONTINUATION_35_12 | HOLDOUT | 92 | 19 | 71 | 10.53% | -8.76% | 0.35 | -12.48 |
 | SHORT_MIXED_CONTINUATION | TRAIN | 0 | 0 | 0 | — | — | — | — |
 | SHORT_MIXED_CONTINUATION | VALIDATION | 0 | 0 | 0 | — | — | — | — |
 | SHORT_MIXED_CONTINUATION | HOLDOUT | 0 | 0 | 0 | — | — | — | — |
 | SHORT_OVERSOLD_BREAKDOWN | TRAIN | 0 | 0 | 0 | — | — | — | — |
 | SHORT_OVERSOLD_BREAKDOWN | VALIDATION | 0 | 0 | 0 | — | — | — | — |
 | SHORT_OVERSOLD_BREAKDOWN | HOLDOUT | 0 | 0 | 0 | — | — | — | — |
-| SHORT_OVERSOLD_BREAKDOWN_EXTENDED | TRAIN | 21 | 7 | 13 | 0.00% | -21.60% | 0.00 | -11.34 |
-| SHORT_OVERSOLD_BREAKDOWN_EXTENDED | VALIDATION | 18 | 2 | 16 | 0.00% | -12.56% | 0.00 | -1.88 |
+| SHORT_OVERSOLD_BREAKDOWN_EXTENDED | TRAIN | 23 | 7 | 16 | 0.00% | -21.60% | 0.00 | -11.34 |
+| SHORT_OVERSOLD_BREAKDOWN_EXTENDED | VALIDATION | 16 | 2 | 14 | 0.00% | -12.56% | 0.00 | -1.88 |
 | SHORT_OVERSOLD_BREAKDOWN_EXTENDED | HOLDOUT | 27 | 6 | 21 | 16.67% | -13.51% | 0.12 | -6.08 |
 | LONG_FILTER_B_VOLUME_12 | TRAIN | 105 | 57 | 46 | 17.54% | -3.46% | 0.71 | -14.79 |
-| LONG_FILTER_B_VOLUME_12 | VALIDATION | 26 | 10 | 16 | 30.00% | -12.96% | 0.41 | -9.72 |
-| LONG_FILTER_B_VOLUME_12 | HOLDOUT | 1 | 0 | 1 | — | — | — | — |
+| LONG_FILTER_B_VOLUME_12 | VALIDATION | 27 | 11 | 16 | 27.27% | -17.18% | 0.32 | -14.17 |
+| LONG_FILTER_B_VOLUME_12 | HOLDOUT | 0 | 0 | 0 | — | — | — | — |
 | LONG_FILTER_C_ADX_30 | TRAIN | 98 | 45 | 50 | 24.44% | -2.06% | 0.84 | -6.94 |
-| LONG_FILTER_C_ADX_30 | VALIDATION | 21 | 8 | 13 | 25.00% | -15.58% | 0.22 | -9.35 |
-| LONG_FILTER_C_ADX_30 | HOLDOUT | 2 | 0 | 2 | — | — | — | — |
+| LONG_FILTER_C_ADX_30 | VALIDATION | 23 | 9 | 14 | 22.22% | -20.45% | 0.16 | -13.80 |
+| LONG_FILTER_C_ADX_30 | HOLDOUT | 0 | 0 | 0 | — | — | — | — |
 | LONG_FILTER_E_VOLUME_ADX | TRAIN | 63 | 28 | 33 | 28.57% | 3.82% | 1.34 | 8.03 |
-| LONG_FILTER_E_VOLUME_ADX | VALIDATION | 17 | 6 | 11 | 33.33% | -15.28% | 0.28 | -6.88 |
-| LONG_FILTER_E_VOLUME_ADX | HOLDOUT | 1 | 0 | 1 | — | — | — | — |
+| LONG_FILTER_E_VOLUME_ADX | VALIDATION | 18 | 7 | 11 | 28.57% | -21.58% | 0.19 | -11.33 |
+| LONG_FILTER_E_VOLUME_ADX | HOLDOUT | 0 | 0 | 0 | — | — | — | — |
 | LONG_FILTER_H_ALL_THREE | TRAIN | 53 | 24 | 28 | 29.17% | 1.63% | 1.18 | 2.93 |
-| LONG_FILTER_H_ALL_THREE | VALIDATION | 13 | 5 | 8 | 40.00% | -10.98% | 0.39 | -4.12 |
-| LONG_FILTER_H_ALL_THREE | HOLDOUT | 1 | 0 | 1 | — | — | — | — |
+| LONG_FILTER_H_ALL_THREE | VALIDATION | 14 | 5 | 9 | 40.00% | -10.98% | 0.39 | -4.12 |
+| LONG_FILTER_H_ALL_THREE | HOLDOUT | 0 | 0 | 0 | — | — | — | — |
 | LONG_NO_CHASE_VOLUME_12 | TRAIN | 70 | 36 | 33 | 22.22% | 1.34% | 1.12 | 3.62 |
-| LONG_NO_CHASE_VOLUME_12 | VALIDATION | 24 | 9 | 15 | 22.22% | -15.47% | 0.36 | -10.44 |
-| LONG_NO_CHASE_VOLUME_12 | HOLDOUT | 1 | 0 | 1 | — | — | — | — |
-| LENS_TREND_ALIGNMENT | TRAIN | 1899 | 907 | 975 | 13.56% | -8.01% | 0.32 | -545.16 |
-| LENS_TREND_ALIGNMENT | VALIDATION | 616 | 272 | 342 | 15.44% | -8.47% | 0.36 | -172.86 |
-| LENS_TREND_ALIGNMENT | HOLDOUT | 669 | 298 | 363 | 17.79% | -6.56% | 0.49 | -146.62 |
-| LENS_MOMENTUM_VOLUME | TRAIN | 730 | 386 | 336 | 13.47% | -7.28% | 0.41 | -210.81 |
-| LENS_MOMENTUM_VOLUME | VALIDATION | 208 | 88 | 118 | 23.86% | -4.55% | 0.67 | -30.04 |
-| LENS_MOMENTUM_VOLUME | HOLDOUT | 273 | 119 | 151 | 21.01% | -3.36% | 0.75 | -29.96 |
-| LENS_PULLBACK_ENTRY | TRAIN | 550 | 261 | 285 | 14.56% | -8.22% | 0.31 | -160.97 |
-| LENS_PULLBACK_ENTRY | VALIDATION | 158 | 69 | 89 | 8.70% | -9.54% | 0.30 | -49.35 |
-| LENS_PULLBACK_ENTRY | HOLDOUT | 176 | 84 | 90 | 13.10% | -2.99% | 0.78 | -18.82 |
-| LENS_BREAKOUT_CONFIRMATION | TRAIN | 709 | 398 | 293 | 15.58% | -7.15% | 0.36 | -213.47 |
-| LENS_BREAKOUT_CONFIRMATION | VALIDATION | 237 | 98 | 139 | 22.45% | -7.79% | 0.44 | -57.23 |
-| LENS_BREAKOUT_CONFIRMATION | HOLDOUT | 297 | 140 | 154 | 20.71% | -4.55% | 0.64 | -47.83 |
-| LENS_EXHAUSTION_GUARD | TRAIN | 1275 | 610 | 658 | 14.92% | -7.76% | 0.35 | -354.81 |
-| LENS_EXHAUSTION_GUARD | VALIDATION | 410 | 174 | 234 | 12.64% | -8.21% | 0.40 | -107.17 |
-| LENS_EXHAUSTION_GUARD | HOLDOUT | 414 | 190 | 221 | 15.26% | -5.49% | 0.59 | -78.28 |
-| LONG_CONFIRMATION | TRAIN | 745 | 388 | 355 | 18.04% | -5.69% | 0.51 | -165.52 |
-| LONG_CONFIRMATION | VALIDATION | 147 | 57 | 85 | 22.81% | -5.95% | 0.67 | -25.43 |
-| LONG_CONFIRMATION | HOLDOUT | 242 | 121 | 119 | 14.88% | -6.53% | 0.54 | -59.23 |
+| LONG_NO_CHASE_VOLUME_12 | VALIDATION | 25 | 10 | 15 | 20.00% | -19.86% | 0.29 | -14.90 |
+| LONG_NO_CHASE_VOLUME_12 | HOLDOUT | 0 | 0 | 0 | — | — | — | — |
+| LENS_TREND_ALIGNMENT | TRAIN | 1924 | 911 | 1006 | 13.72% | -7.95% | 0.32 | -542.93 |
+| LENS_TREND_ALIGNMENT | VALIDATION | 642 | 302 | 333 | 14.24% | -9.05% | 0.33 | -205.00 |
+| LENS_TREND_ALIGNMENT | HOLDOUT | 648 | 273 | 369 | 16.85% | -6.46% | 0.51 | -132.20 |
+| LENS_MOMENTUM_VOLUME | TRAIN | 739 | 387 | 347 | 13.44% | -7.29% | 0.41 | -211.73 |
+| LENS_MOMENTUM_VOLUME | VALIDATION | 217 | 100 | 112 | 20.00% | -6.65% | 0.54 | -49.85 |
+| LENS_MOMENTUM_VOLUME | HOLDOUT | 266 | 111 | 154 | 22.52% | -2.32% | 0.83 | -19.35 |
+| LENS_PULLBACK_ENTRY | TRAIN | 553 | 261 | 286 | 14.56% | -8.22% | 0.31 | -160.97 |
+| LENS_PULLBACK_ENTRY | VALIDATION | 169 | 81 | 88 | 7.41% | -10.95% | 0.24 | -66.54 |
+| LENS_PULLBACK_ENTRY | HOLDOUT | 168 | 76 | 92 | 14.47% | -1.41% | 0.90 | -8.01 |
+| LENS_BREAKOUT_CONFIRMATION | TRAIN | 734 | 402 | 327 | 16.17% | -6.92% | 0.38 | -208.71 |
+| LENS_BREAKOUT_CONFIRMATION | VALIDATION | 231 | 104 | 122 | 22.12% | -7.59% | 0.43 | -59.21 |
+| LENS_BREAKOUT_CONFIRMATION | HOLDOUT | 295 | 132 | 162 | 18.94% | -4.95% | 0.62 | -49.04 |
+| LENS_EXHAUSTION_GUARD | TRAIN | 1289 | 611 | 670 | 15.06% | -7.67% | 0.35 | -351.61 |
+| LENS_EXHAUSTION_GUARD | VALIDATION | 431 | 195 | 231 | 10.77% | -9.67% | 0.31 | -141.37 |
+| LENS_EXHAUSTION_GUARD | HOLDOUT | 394 | 171 | 221 | 15.20% | -4.92% | 0.64 | -63.04 |
+| LONG_CONFIRMATION | TRAIN | 746 | 389 | 355 | 18.25% | -5.50% | 0.52 | -160.40 |
+| LONG_CONFIRMATION | VALIDATION | 160 | 61 | 92 | 22.95% | -7.57% | 0.60 | -34.61 |
+| LONG_CONFIRMATION | HOLDOUT | 229 | 118 | 110 | 12.71% | -6.48% | 0.56 | -57.32 |
 | LONG_MIXED_BREAKOUT_SIMPLE | TRAIN | 0 | 0 | 0 | — | — | — | — |
 | LONG_MIXED_BREAKOUT_SIMPLE | VALIDATION | 0 | 0 | 0 | — | — | — | — |
 | LONG_MIXED_BREAKOUT_SIMPLE | HOLDOUT | 0 | 0 | 0 | — | — | — | — |

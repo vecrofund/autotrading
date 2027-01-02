@@ -1398,11 +1398,12 @@ def _hull_scan_5m_symbol(symbol, raw5, hull_settings, stored_ts):
                 "low": float(candle.low), "close": signal_close,
             },
             features=features5, signal=signal,
+            max_entry_delay_seconds=hull_settings["hull_5m_max_entry_delay_seconds"],
         )
         if result.get("signal"):
             logging.info(
                 "%s Hull+AlphaTrend 5m main PAPER | direction=%s status=%s | %s",
-                symbol, signal["direction"], result.get("status"), signal["reason"],
+                symbol, signal["direction"], result.get("status"), result.get("reason", signal["reason"]),
             )
 
 
@@ -1496,11 +1497,12 @@ def _hull_scan_15m_symbol(symbol, raw15, cfg, stored_ts):
                 "live_indicators": hull_alpha_strategy.live_indicators(raw15, signal_rows)
                 if latest else None,
             },
+            max_entry_delay_seconds=cfg["hull_15m_max_entry_delay_seconds"],
         )
         if result.get("signal"):
             logging.info(
                 "%s Hull+AlphaTrend 15m main PAPER | direction=%s status=%s | %s",
-                symbol, direction, result.get("status"), reason,
+                symbol, direction, result.get("status"), result.get("reason", reason),
             )
 
 
@@ -3553,7 +3555,8 @@ def _fee_adjusted_breakeven_stop(direction, entry, qty, entry_fee, fee_rate, sli
     raise ValueError("direction must be LONG or SHORT.")
 
 
-def process_hull_main_candle(strategy_key, symbol, candle_ts, ohlc, features, signal):
+def process_hull_main_candle(strategy_key, symbol, candle_ts, ohlc, features, signal,
+                             *, max_entry_delay_seconds=None):
     strategy_key = str(strategy_key or "").strip().upper()
     if strategy_key not in strategy_forward.HULL_ALPHA_KEYS:
         raise ValueError(f"Unknown HULL strategy key: {strategy_key!r}")
@@ -3590,6 +3593,15 @@ def process_hull_main_candle(strategy_key, symbol, candle_ts, ohlc, features, si
             if inserted.rowcount != 1:
                 con.rollback()
                 return {"duplicate": True, "signal": bool(direction)}
+            # Price retrieval and waiting for the portfolio/SQLite locks can
+            # consume the remaining entry window after the initial age check.
+            if direction and signal.get("passed") and max_entry_delay_seconds is not None:
+                age = time.time() - datetime.fromisoformat(ts).timestamp()
+                if age > max_entry_delay_seconds:
+                    signal = dict(signal, passed=False, reason=(
+                        f"Closed {timeframe} signal is stale ({age:.0f}s old; "
+                        f"limit {max_entry_delay_seconds}s)."
+                    ))
             live = signal.get("live_indicators")
             if live:
                 con.execute(
@@ -3718,8 +3730,8 @@ def process_hull_main_candle(strategy_key, symbol, candle_ts, ohlc, features, si
                                 status = "BLOCKED"
                                 reason = str(decision.get("_entry_block_reason") or "Main PAPER risk control blocked entry.")
             con.execute(
-                "UPDATE hull_signal_log SET status=?,reason=? WHERE strategy_key=? AND symbol=? AND candle_ts=?",
-                (status, reason[:900], strategy_key, symbol, ts),
+                "UPDATE hull_signal_log SET status=?,reason=?,passed=? WHERE id=?",
+                (status, reason[:900], int(bool(signal.get("passed"))), inserted.lastrowid),
             )
             if direction:
                 action = "BUY" if direction == "LONG" else "SELL"

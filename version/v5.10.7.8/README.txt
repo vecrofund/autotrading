@@ -23,9 +23,11 @@ V5.10.7.8 — HULL + AlphaTrend in the shared main PAPER portfolio
 - Removes the separate HULL Forward position dashboard/API surface. HULL
   controls remain editable from the Markets settings page.
 - HULL 5m / 15m can scan every verified Bybit USDT perpetual market (`0`
-  symbol limit), ranked by turnover with open HULL positions first. Sweeps
-  align to closed candles, stagger 15m after 5m, and retain signal freshness
-  and existing PAPER risk limits.
+  symbol limit). Open HULL positions are queued first, then markets by
+  turnover. Each worker analyses its own market as soon as its candles arrive.
+  PAPER writes remain serialized and the entry age is rechecked after locking.
+  The monitors schedule sweeps from candle boundaries, with a two-minute
+  offset for 15m. Both share the existing Bybit request limiter.
 - A 15m HULL max-hold setting of `0` disables only the time-stop; SL, TP,
   trailing, liquidation checks, and portfolio risk caps remain active.
 - Partial TP proceeds, fees, and realized P/L are aggregated into the final

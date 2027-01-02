@@ -229,19 +229,163 @@ class HullAlphaStrategyTests(unittest.TestCase):
             )
             self.assertEqual(capped, ["OPENUSDT", "SOLUSDT"])
 
-    def test_hull_candle_prefetch_preserves_symbol_errors(self):
-        def fake_candles(symbol, timeframe):
-            if symbol == "BADUSDT":
-                raise RuntimeError("Bybit unavailable")
-            return (symbol, timeframe)
+    def test_hull_fast_symbol_is_analysed_while_slow_fetch_is_still_waiting(self):
+        for timeframe in ("5m", "15m"):
+            with self.subTest(timeframe=timeframe):
+                slow_started = threading.Event()
+                fast_analysed = threading.Event()
+                order = []
 
-        with patch.object(bot, "candles", side_effect=fake_candles):
-            fetched = bot._hull_fetch_candles_parallel(
-                ["BTCUSDT", "BADUSDT", "ETHUSDT"], "5m",
-            )
-        self.assertEqual(fetched["BTCUSDT"], ("BTCUSDT", "5m"))
-        self.assertEqual(fetched["ETHUSDT"], ("ETHUSDT", "5m"))
-        self.assertIsInstance(fetched["BADUSDT"], RuntimeError)
+                def fetch(symbol, tf):
+                    if symbol == "SLOW":
+                        slow_started.set()
+                        if not fast_analysed.wait(timeout=3):
+                            raise TimeoutError("Fast analysis waited for the sweep")
+                    elif symbol == "FAST":
+                        if not slow_started.wait(timeout=3):
+                            raise TimeoutError("Slow request did not start")
+                    else:
+                        raise RuntimeError("Bybit unavailable")
+                    return (symbol, tf)
+
+                def analyse(symbol, bars, cfg, stored):
+                    order.append((symbol, bars, stored))
+                    if symbol == "FAST":
+                        fast_analysed.set()
+
+                with patch.object(bot, "candles", side_effect=fetch), \
+                     patch.object(bot, "ANALYSIS_WORKERS", 2), \
+                     patch.object(bot, f"_hull_scan_{timeframe}_symbol", side_effect=analyse), \
+                     self.assertLogs(level="WARNING") as messages:
+                    count = bot._hull_scan_parallel(
+                        ["SLOW", "BAD", "fast", "FAST"], timeframe, {}, {"FAST": "previous"},
+                    )
+                self.assertEqual(count, 3)
+                self.assertEqual(order, [
+                    ("FAST", ("FAST", timeframe), "previous"),
+                    ("SLOW", ("SLOW", timeframe), None),
+                ])
+                self.assertIn("BAD", messages.output[0])
+                self.assertIn("Bybit unavailable", messages.output[0])
+
+    def test_hull_next_sweep_does_not_skip_a_candle_due_to_two_second_offset(self):
+        for period, offset in ((300, 0), (900, 120)):
+            with self.subTest(period=period):
+                started_at = 3600 + offset + 2.25
+                delay = bot._hull_monitor_sleep_seconds(
+                    100, period, period, phase_offset_seconds=offset,
+                    now_epoch=started_at + 150, now_monotonic=250,
+                )
+                self.assertEqual(delay, period - 150.25)
+                self.assertEqual(bot._hull_monitor_sleep_seconds(
+                    100, period, period, phase_offset_seconds=offset,
+                    now_epoch=started_at + period + 5, now_monotonic=105 + period,
+                ), 5.0)
+
+    def test_kline_cache_cannot_promote_an_unfinished_bar_after_close(self):
+        params = {"interval": "5", "symbol": "TESTUSDT"}
+        with patch.object(bot, "_bybit_kline_cache", {}), \
+             patch.object(bot, "_reserve_bybit_request_slot"), \
+             patch.object(bot.time, "time", return_value=299.5) as clock, \
+             patch.object(bot.requests, "get") as get:
+            get.return_value.status_code = 200
+            get.return_value.json.side_effect = [
+                {"retCode": 0, "result": {"close": 10}},
+                {"retCode": 0, "result": {"close": 11}},
+            ]
+            self.assertEqual(bot._bybit_get("/v5/market/kline", params)["close"], 10)
+            self.assertEqual(bot._bybit_get("/v5/market/kline", params)["close"], 10)
+            clock.return_value = 302.0
+            self.assertEqual(bot._bybit_get("/v5/market/kline", params)["close"], 11)
+            self.assertEqual(get.call_count, 2)
+
+    def test_parallel_hull_scans_persist_each_new_bar_once_and_in_order(self):
+        symbols = ["ONEUSDT", "TWOUSDT", "THREEUSDT", "FOURUSDT"]
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            base = Path(directory)
+            stack.enter_context(patch.object(strategy_forward, "_paths", return_value=(
+                base / "forward.sqlite3", base / "forward_config.json",
+            )))
+            con = self._main_paper_test_setup(stack, base, symbols)
+            stack.callback(con.close)
+            cfg = strategy_forward.load_config()
+            for tf, minutes in [("5m", 5), ("15m", 15)]:
+                with self.subTest(timeframe=tf):
+                    bars = sample_candles(299)
+                    bars["open_time"] = 1700000000000 + np.arange(299) * minutes * 60000
+                    bars["close_time"] = bars.open_time + minutes * 60000 - 1
+                    times = [datetime.fromtimestamp(int(ms) / 1000, tz=timezone.utc).isoformat()
+                             for ms in bars.close_time.tail(3)]
+                    latest = dict.fromkeys(symbols, times[0])
+                    with patch.object(bot, "candles", side_effect=lambda *args: bars.copy()):
+                        bot._hull_scan_parallel(symbols, tf, cfg, latest)
+                        with patch.object(strategy, "indicator_signals") as indicators:
+                            bot._hull_scan_parallel(symbols, tf, cfg, dict.fromkeys(symbols, times[-1]))
+                            indicators.assert_not_called()
+                    for symbol in symbols:
+                        rows = con.execute(
+                            "SELECT candle_ts FROM hull_signal_log WHERE timeframe=? AND symbol=? ORDER BY id",
+                            (tf, symbol),
+                        ).fetchall()
+                        self.assertEqual([r[0] for r in rows], times[1:])
+                        current = con.execute(
+                            "SELECT candle_ts FROM hull_live_indicators WHERE timeframe=? AND symbol=?",
+                            (tf, symbol),
+                        ).fetchone()
+                        self.assertEqual(current[0], times[-1])
+
+    def test_hull_skips_expired_mtf_requests_but_rejects_late_confirmations(self):
+        bars = sample_candles()
+        signals = strategy.indicator_signals(bars)
+        i = int(np.flatnonzero(signals.confirmed_buy & signals.hull_up)[-1])
+        bars = bars.iloc[:i + 1].copy()
+        bars["open_time"] = 1700000000000 + np.arange(len(bars)) * 300000
+        bars["close_time"] = bars.open_time + 300000 - 1
+        close = bars.close_time.iloc[-1] / 1000
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            strategy_forward, "_paths", return_value=(Path(tmp) / "db", Path(tmp) / "config")
+        ):
+            cfg = strategy_forward.load_config()
+        cfg.update(hull_5m_require_mtf_alignment=True, hull_5m_max_entry_delay_seconds=120)
+        for initial_age in (121, 119):
+            with self.subTest(initial_age=initial_age), ExitStack() as stack:
+                now = stack.enter_context(patch.object(bot.time, "time", return_value=close + initial_age))
+                fetch = stack.enter_context(patch.object(bot, "candles", return_value=bars))
+                def slow_context(*args):
+                    now.return_value = close + 121
+                    return {"1h": {"trend": "BULLISH"}, "4h": {"trend": "BULLISH"}}
+                stack.enter_context(patch.object(bot, "higher_timeframe_context", side_effect=slow_context))
+                stack.enter_context(patch.object(bot, "_hull_alpha_15m_trend", return_value="BULLISH"))
+                live = stack.enter_context(patch.object(bot, "live_price"))
+                process = stack.enter_context(patch.object(bot, "process_hull_main_candle", return_value={}))
+                bot._hull_scan_5m_symbol("TESTUSDT", bars, cfg, None)
+                self.assertEqual(fetch.call_count, int(initial_age < 120))
+                live.assert_not_called()
+                signal = process.call_args.kwargs["signal"]
+                self.assertFalse(signal["passed"])
+                self.assertIn("is stale", signal["reason"])
+
+    def test_hull_expiry_is_checked_again_at_serialized_execution(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            base = Path(directory)
+            stack.enter_context(patch.object(strategy_forward, "_paths", return_value=(
+                base / "forward.sqlite3", base / "forward_config.json",
+            )))
+            con = self._main_paper_test_setup(stack, base, ["TESTUSDT"])
+            stack.callback(con.close)
+            for key, limit in [(strategy_forward.HULL_ALPHA_5M_KEY, 120),
+                               (strategy_forward.HULL_ALPHA_15M_KEY, 300)]:
+                result = bot.process_hull_main_candle(
+                    key, "TESTUSDT", (datetime.now(timezone.utc) - timedelta(seconds=limit+1)).isoformat(),
+                    dict(open=100, high=101, low=99, close=100), dict(atr=0.5),
+                    dict(direction="LONG", passed=True, reason="aligned"), max_entry_delay_seconds=limit,
+                )
+                self.assertEqual(result["status"], "HULL_FILTERED")
+                self.assertIn("is stale", result["reason"])
+                self.assertEqual(con.execute(
+                    "SELECT passed FROM hull_signal_log WHERE strategy_key=?", (key,)
+                ).fetchone()[0], 0)
+                self.assertFalse(result["opened"])
 
     def test_hull_scan_cadence_aligns_with_closed_candles_and_staggers_15m(self):
         self.assertEqual(bot._hull_scan_cadence_seconds(60, 300), 300)

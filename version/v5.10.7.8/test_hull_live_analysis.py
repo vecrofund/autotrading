@@ -42,9 +42,7 @@ class LiveHullAnalysisTests(unittest.TestCase):
                 stack.enter_context(patch.object(bot, "hull_main_scan_state", return_value={
                     "latest": {}, "open_symbols": [],
                 }))
-                stack.enter_context(patch.object(bot, "_hull_5m_first_sweep_complete"))
-                stack.enter_context(patch.object(bot, "_hull_fetch_candles_parallel",
-                                                 return_value={"XRPUSDT": bars}))
+                stack.enter_context(patch.object(bot, "candles", return_value=bars))
                 process = stack.enter_context(patch.object(bot, "process_hull_main_candle", return_value={}))
                 stack.enter_context(patch.object(bot.time, "sleep", side_effect=(
                     [None, StopIteration] if minutes == 15 else [StopIteration]
