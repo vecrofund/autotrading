@@ -1291,6 +1291,55 @@ def hull_paper_config_api():
         return jsonify(ok=False, error=str(exc)), 500
 
 
+def _decision_source(reason, position_event=False):
+    text = str(reason or "").strip().upper()
+    if position_event:
+        return "POSITION"
+    if text.startswith(("HULL 5M ", "HULL 15M ")):
+        return " ".join(text.split()[:2])
+    if text.startswith("REGIME BLOCK:"):
+        return "FILTRAS"
+    return "LOCAL" if text.startswith("LOCAL") else "AI"
+
+
+def _live_hull_indicators(symbol=None):
+    """Read the scanner's latest closed bars without requesting fresh market data."""
+    if not Path(DB_PATH).is_file():
+        return {}
+    con = dbconn()
+    try:
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE name='hull_live_indicators'").fetchone():
+            return {}
+        # A chart label can precede its confirmation, and a later candle can have
+        # no new signal. Only the matching confirmation has an execution outcome.
+        sql = """SELECT h.symbol,h.timeframe,h.candle_ts,h.hull_direction,h.hull,h.alpha_trend,
+                        h.label,h.label_ts,h.confirmed,h.confirmed_ts,l.status,l.reason,
+                        bar.created_at AS analyzed_at, COALESCE(bar.signal_close,archive.close) AS close
+                 FROM hull_live_indicators h
+                 LEFT JOIN hull_signal_log bar ON bar.strategy_key=h.strategy_key
+                    AND bar.symbol=h.symbol AND bar.candle_ts=h.candle_ts
+                 LEFT JOIN market_candles archive ON h.timeframe='15m' AND bar.signal_close IS NULL
+                    AND archive.symbol=h.symbol AND archive.candle_ts=h.candle_ts
+                 LEFT JOIN hull_signal_log l ON l.strategy_key=h.strategy_key
+                    AND l.symbol=h.symbol AND l.candle_ts=h.confirmed_ts
+                    AND l.direction=CASE h.confirmed WHEN 'BUY' THEN 'LONG' WHEN 'SELL' THEN 'SHORT' END"""
+        if symbol:
+            sql += " WHERE h.symbol=?"
+        result = {}
+        for row in con.execute(sql, (symbol,) if symbol else ()):
+            data = dict(row)
+            result.setdefault(data.pop("symbol"), {})[data.pop("timeframe")] = data
+        return result
+    finally:
+        con.close()
+
+
+@app.route("/api/analysis/hull")
+def live_hull_api():
+    # Keep the short-interval feed independent of the full strategy history scan.
+    return jsonify(ok=True, hull_indicators=_live_hull_indicators())
+
+
 @app.route("/api/analysis/quality")
 def analysis_quality_api():
     try:
@@ -1351,8 +1400,11 @@ def market_analysis_api(symbol):
                 "WHERE symbol=? ORDER BY ts DESC LIMIT 1", (symbol,)
             ).fetchone()
         decision = dict(decision_row) if decision_row else None
+        if decision:
+            decision["source"] = _decision_source(decision["reason"], decision["action"] == "UPDATE")
         snapshot = dict(snapshot_row) if snapshot_row else None
         return jsonify(ok=True, symbol=symbol, analysis=analysis, decision=decision,
+                       hull_indicators={} if as_of else _live_hull_indicators(symbol).get(symbol, {}),
                        snapshot=snapshot, context_time=cutoff,
                        view_mode="ENTRY" if as_of else "LATEST")
     except Exception as exc:
@@ -1703,11 +1755,7 @@ def status():
                     or "MOVED SL TO FEE-ADJUSTED BREAKEVEN" in reason_upper
                 )
             )
-            dec["source"] = (
-                "POSITION" if is_position_event
-                else "LOCAL" if reason_upper.startswith("LOCAL")
-                else "AI"
-            )
+            dec["source"] = _decision_source(reason_upper, is_position_event)
             if action == "UPDATE":
                 dec["status"] = "Opened" if symbol in open_by_symbol else "Closed/Not active"
             else:
@@ -3680,9 +3728,35 @@ button{border:1px solid var(--line);border-radius:10px;padding:10px 15px;backgro
 .live-lens-pill{display:inline-block;margin:1px 3px 1px 0;padding:2px 6px;border-radius:10px;font-size:9px;font-weight:800;border:1px solid transparent}
 .live-lens-pill.pass{background:rgba(6,59,45,.7);border-color:#087c5b;color:#65e8b3}
 .live-lens-pill.reject{background:rgba(71,38,27,.62);border-color:#86513c;color:#f1b18d}
-.live-lens-empty{padding:10px;color:#91a7c0;font-size:10px}.live-analysis-meta{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 11px;margin:0 10px 8px;border:1px solid rgba(91,139,190,.18);border-radius:8px;background:rgba(7,15,26,.38);color:#92a9c2;font-size:10px;line-height:1.45}.live-analysis-short{min-width:310px;max-width:680px;white-space:normal;line-height:1.45}.live-analysis-short .tf-line{color:#d9e8f8;font-weight:700}.live-analysis-short .filter-line{color:#91a9c4;font-size:10px}.live-analysis-pill{display:inline-block;margin:1px 3px 1px 0;padding:2px 6px;border-radius:9px;font-size:9px;font-weight:800;border:1px solid rgba(110,145,180,.2);background:rgba(20,37,57,.7);color:#b8cce1}.live-analysis-pill.pass{border-color:#087c5b;background:rgba(6,59,45,.7);color:#65e8b3}.live-analysis-pill.reject{border-color:#86513c;background:rgba(71,38,27,.62);color:#f1b18d}.live-decisions-tablewrap{max-height:68vh;overflow:auto;max-height:520px;overflow:auto}.live-decisions-tablewrap td:last-child{white-space:normal;min-width:320px}.live-decisions-tablewrap td:nth-child(2){font-weight:800}
+.live-lens-empty{padding:10px;color:#91a7c0;font-size:10px}
 @media(max-width:700px){.live-lens-wrap{padding:8px}.live-lens-heading{align-items:flex-start;flex-direction:column}.live-lens-summary{grid-template-columns:repeat(2,minmax(0,1fr))}}
-.dashboard-grid [data-panel="ai"] .live-decisions-tablewrap{max-height:68vh;overflow:auto;flex:1 1 auto;max-height:520px!important;min-height:160px;overflow:auto}
+
+
+.dashboard-grid [data-panel="ai"] .cardhead{min-height:30px;margin-bottom:6px}
+.live-hull-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 6px 6px;color:#a6bad1;font-size:11px}
+.live-hull-tools input,.live-hull-tools select{background:#0b1626;border:1px solid #334964;color:#e3efff;border-radius:6px;padding:6px 8px;font:inherit}
+.live-hull-tools input{width:128px}
+.live-hull-tools select{cursor:pointer}
+.live-hull-tools #decisionCount{font-variant-numeric:tabular-nums}
+.live-engine{margin-left:auto;font-size:11px;font-weight:650}
+.live-hint{margin:0 6px 7px;font-size:11px;color:#98adc6;line-height:1.45}
+.live-hull-tools .pending,.hull-details .pending,.live-decisions-tablewrap .pending{color:#ffd36b}
+.hull-details{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(265px,100%),1fr));gap:8px;margin:9px 0}
+.hull-details .shared-analysis-tf-card{line-height:1.6;overflow-wrap:anywhere}
+.dashboard-grid [data-panel="ai"] .live-decisions-tablewrap{flex:1 1 auto;min-height:0;overflow:auto}
+.dashboard-grid .dash-panel .live-decisions-tablewrap table{width:100%!important;font-variant-numeric:tabular-nums}
+.live-decisions-tablewrap th{position:sticky;top:0;z-index:2;background:#16263a;color:#aec4db}
+.live-decisions-tablewrap td{vertical-align:middle;white-space:nowrap}
+.live-decisions-tablewrap .live-line{height:19px;display:flex;gap:7px;align-items:center}
+.live-decisions-tablewrap .live-line+.live-line{margin-top:3px}
+.live-decisions-tablewrap .live-line small,.live-position{color:#a6bad1;font-size:10px}
+.live-decisions-tablewrap .live-line .pending{color:#ffd36b}
+.live-decisions-tablewrap .live-line .interval{min-width:24px;color:#d5e5f8}
+.live-decisions-tablewrap .live-line .pill{min-width:39px;text-align:center;padding:2px 6px}
+.live-decisions-tablewrap .live-position{display:block;margin-top:3px;color:#8dc8ff}
+.live-decisions-tablewrap .live-price{justify-content:flex-end}
+.live-decisions-tablewrap .live-result{color:#cedeef}
+.live-decisions-tablewrap .market-analysis-click-row:focus-visible{outline:2px solid #66adff;outline-offset:-2px}
 
 #signalLensLog td:last-child{max-width:560px;white-space:normal;line-height:1.45;color:#9fb3cb}
 .ai-lens-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;margin:12px 0}
@@ -3732,7 +3806,23 @@ button{border:1px solid var(--line);border-radius:10px;padding:10px 15px;backgro
 <section class="dashboard-grid" id="dashboardGrid">
 <div class="card chartcard dash-panel" data-panel="market" style="--span:6;--rows:14"><div class="market-chart-layout no-position" id="marketChartLayout"><div id="chartPositionOverlay" class="chart-position-overlay empty"></div><div class="market-chart-main"><div class="cardhead market-cardhead"><div class="tabs"><select id="chartSymbolSelect" aria-label="Pasirinkti grafiko valiutą" title="Pasirink grafiko valiutą iš sąrašo" style="width:210px;max-width:250px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:#0d1929;color:var(--text);font-weight:750"><option value="">Įkeliamos rinkos…</option></select><button class="selected" data-interval="15m">15m</button><button data-interval="1h">1h</button><button data-interval="4h">4h</button><button data-interval="1d">1d</button><span id="marketWsStatus" class="market-ws-status connecting" title="Bybit Linear viešo WebSocket būsena">WS CONNECTING</span></div><button class="panel-grip" title="Tempti skydelį">⠿</button></div><div class="chart-wrap"><div id="marketChart" class="chart"></div><div id="marketChartTimeAxis" class="market-chart-time-axis" aria-label="Grafiko laiko ašis"></div></div><div id="tradeLineLegend" class="chart-legend"></div></div></div><div class="resize-y-grip" title="Tempti apatinį kraštą – keisti aukštį"></div><div class="resize-grip" title="Keisti plotį ir aukštį"></div></div>
 <div class="card chartcard dash-panel" id="positions-card" data-panel="positions" style="--span:6;--rows:21"><div class="cardhead"><div class="cardtitle">▣ Aktyvūs sandoriai <span class="position-count" id="activePositionsCount">[0/8]</span></div><span class="green" id="unrealized">+0.00 USDT</span><button class="panel-grip" title="Tempti skydelį">⠿</button></div><div class="tablewrap active-trades-scroll"><table><thead><tr><th>Veiksmas</th><th data-sort-key="symbol">Valiuta <span class="sort-indicator">↕</span></th><th data-sort-key="margin">MARGIN <span class="sort-indicator">↕</span></th><th data-sort-key="margin_equity">MARGIN / Equity <span class="sort-indicator">↕</span></th><th data-sort-key="net_pnl">Grynasis P/L <span class="sort-indicator">↕</span></th><th data-sort-key="roi">ROI / MARGIN <span class="sort-indicator">↕</span></th><th data-sort-key="direction">Kryptis <span class="sort-indicator">↕</span></th><th data-sort-key="qty">Dydis <span class="sort-indicator">↕</span></th><th data-sort-key="entry">Entry <span class="sort-indicator">↕</span></th><th data-sort-key="leverage">Svertas <span class="sort-indicator">↕</span></th><th data-sort-key="liquidation_price">Likvidacija <span class="sort-indicator">↕</span></th><th data-sort-key="gross_pnl">Bruto P/L <span class="sort-indicator">↕</span></th><th data-sort-key="estimated_fees">Mokesčiai <span class="sort-indicator">↕</span></th><th data-sort-key="stop">SL <span class="sort-indicator">↕</span></th><th data-sort-key="target">TP <span class="sort-indicator">↕</span></th></tr></thead><tbody id="positions"></tbody></table></div><div class="empty" id="noPositions">Nėra atidarytų pozicijų</div><div class="resize-y-grip" title="Tempti apatinį kraštą – keisti aukštį"></div><div class="resize-grip" title="Keisti plotį ir aukštį"></div></div>
-<div class="card tablecard dash-panel" data-panel="ai" style="--span:6;--rows:32"><div class="cardhead"><div class="cardtitle">◷ Live Analizė · 15m + 1h + 4h</div><span class="muted" id="decisionCount">0 rinkų</span><button class="panel-grip" title="Tempti skydelį">⠿</button></div><div class="live-analysis-meta" id="liveAnalysisMeta"><span>Viena bendra rinkos analizė: 15m įėjimo laikas · 1h kryptis · 4h rinkos režimas</span><span class="live-scan-badge" id="liveLensScanBadge">SKENUOJAMA</span></div><div class="tablewrap live-decisions-tablewrap"><table class="compact-table"><thead><tr><th>Laikas</th><th>Rinka</th><th>Šaltinis</th><th>Signalas</th><th>Kokybė</th><th>Kaina</th><th>Būsena</th><th>Trumpa analizė · 15m / 1h / 4h</th></tr></thead><tbody id="decisions"><tr><td colspan="8">Laukiama pirmo pilno 15m / 1h / 4h analizės ciklo…</td></tr></tbody></table></div><div class="resize-y-grip" title="Tempti apatinį kraštą – keisti aukštį"></div><div class="resize-grip" title="Keisti plotį ir aukštį"></div></div>
+<div class="card tablecard dash-panel" data-panel="ai" style="--span:6;--rows:32">
+ <div class="cardhead"><div class="cardtitle">Live analize</div><button class="panel-grip" title="Tempti skydelį">⠿</button></div>
+ <div class="live-hull-tools">
+  <input id="liveSymbolFilter" type="search" aria-label="Filtruoti pagal simbolį" placeholder="Rinka, pvz. XRP">
+  <select id="liveResultFilter" aria-label="Filtruoti rinkas"><option value="all">Visos rinkos</option><option value="new">Nauji patvirtinimai</option><option value="rejected">Atmestos žymos</option><option value="open">Atviros pozicijos</option></select>
+  <span id="decisionCount"></span>
+  <span id="liveEngine" class="live-engine" role="status"></span>
+ </div>
+ <div class="live-hint"><b>BUY / SELL</b> – paskutinė žyma · <span style="color:#ffd36b">◷</span> – žvakės duomenys vėluoja · <b>—</b> – nėra įrašo · Pasirink rinką išsamiai analizei.</div>
+ <div class="tablewrap live-decisions-tablewrap">
+  <table class="compact-table"><thead><tr>
+   <th title="Kada botas įrašė kiekvieno intervalo analizę Lietuvos laiku">Analizės laikas</th><th>Rinka</th><th title="Paskutinės nuskaitytos žvakės uždarymas Lietuvos laiku">Žvakė</th><th style="text-align:right" title="Žvakės uždarymo kaina">Kaina</th>
+   <th>HULL</th><th title="Paskutinė žyma ir jos laikas Lietuvos laiku">AlphaTrend</th><th>PAPER sprendimas</th>
+  </tr></thead><tbody id="decisions"><tr><td colspan="7">Laukiama HULL duomenų…</td></tr></tbody></table>
+ </div>
+ <div class="resize-y-grip" title="Tempti apatinį kraštą – keisti aukštį"></div><div class="resize-grip" title="Keisti plotį ir aukštį"></div>
+</div>
 
 <div class="card chartcard dash-panel" data-panel="equity" style="--span:6;--rows:10"><div class="cardhead"><div class="cardtitle">⌁ Kapitalo kreivė</div><div class="equity-ranges"><button type="button" data-equity-range="15m">15m</button><button type="button" data-equity-range="1h">1h</button><button type="button" data-equity-range="4h">4h</button><button type="button" data-equity-range="1d">1d</button><button type="button" data-equity-range="7d">7d</button><button type="button" data-equity-range="1m">1m</button><button type="button" data-equity-range="ALL" class="active">ALL</button></div><button class="panel-grip" title="Tempti skydelį">⠿</button></div><div id="equityChart" class="capitalchart"></div><div id="equityChartTimeAxis" class="equity-chart-time-axis" aria-label="Kapitalo kreivės datos ir laikas"></div><div class="chartinfo chart-range-info" id="equityRangeInfo">Kapitalo istorija įkeliama…</div><div class="resize-y-grip" title="Tempti apatinį kraštą – keisti aukštį"></div><div class="resize-grip" title="Keisti plotį ir aukštį"></div></div>
 </section>
@@ -4814,7 +4904,8 @@ async function refresh(){
    await refresh();
   }catch(err){alert(err.message);btn.disabled=false;btn.textContent='CLOSE'}
  });
- let dec=d.decisions||[];liveAnalysisDecisions=dec;renderLiveAnalysisTable();
+ let dec=d.decisions||[];liveAnalysisDecisions=dec;
+ updateLivePortfolio(engineState,d.state||[]);
  document.getElementById('analysisCount').textContent=dec.length+' įrašų';
  renderUnifiedAnalysisTable();
  const openRows=(d.state||[]).filter(p=>Number(p.qty||0)>0);
@@ -5104,19 +5195,74 @@ document.getElementById('strategyVersionGroups')?.addEventListener('click',event
 });
 
 let analysisSelectedTradeId=null;
-let liveLensLoadInFlight=false;
+let livePositions=new Map();
 let liveAnalysisDecisions=[];
 let liveAnalysisReviews=[];
-let liveAnalysisScanMeta={};
+
+let liveHullFrames={},liveHullLoading=false;
 let selectedMarketAnalysisSymbol='';
 const sharedLensLabels={LENS_LIQUIDITY_SWEEP:'Liquidity Sweep',LENS_FAILED_BREAKOUT:'Failed Breakout',LENS_BREAKOUT_RETEST:'Breakout + Retest',LENS_FVG_ORDER_BLOCK:'FVG + Order Block',LENS_VWAP_ANALYSIS:'VWAP Analysis',LENS_RELATIVE_STRENGTH:'Relative Strength',LENS_BTC_CORRELATION:'BTC Correlation',LENS_CVD_DIVERGENCE:'CVD Divergence',LENS_OPEN_INTEREST:'Open Interest',LENS_VOLATILITY_SQUEEZE:'Volatility Squeeze',LENS_MEAN_REVERSION:'Mean Reversion',LENS_TREND_PULLBACK:'Trend Pullback',LENS_MARKET_STRUCTURE_SHIFT:'Market Structure Shift',LENS_LIQUIDATION_CASCADE:'Liquidation Cascade',LENS_STATISTICAL_MOMENTUM:'Statistical Momentum'};
 const sharedLensOrder=Object.keys(sharedLensLabels).reduce((order,key,index)=>{order[key]=index;return order;},{});
+const hullAnalysisFormat=new Intl.DateTimeFormat('lt-LT',{timeZone:'Europe/Vilnius',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
+const hullClock=new Intl.DateTimeFormat('lt-LT',{timeZone:'Europe/Vilnius',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+const hullCloseFormat=new Intl.DateTimeFormat('lt-LT',{timeZone:'Europe/Vilnius',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+function hullCloseTime(ts,format=hullCloseFormat){
+ const ms=Date.parse(ts||'');
+ // Bybit stores the last millisecond before the interval boundary.
+ return Number.isFinite(ms)?format.format(ms+(ms%1000===999?1:0)):'—';
+}
+function hullSideText(value){
+ const text=({UP:'↑ UP',DOWN:'↓ DOWN',FLAT:'→ Lygu',BUY:'BUY',SELL:'SELL'})[value]||'—';
+ const color=value==='BUY'||value==='UP'?'green':value==='SELL'||value==='DOWN'?'red':'muted';
+ return `<b class="${color}">${strategyEsc(text)}</b>`;
+}
+function hullState(x,tf){
+ const pending=!!x.label&&x.label_ts===x.candle_ts;
+ const fresh=!!x.confirmed&&x.confirmed_ts===x.candle_ts;
+ const lagging=Date.now()-Date.parse(x.candle_ts)>Number.parseInt(tf,10)*60000+1000;
+ return {pending,fresh,lagging};
+}
+function hullOutcome(x){
+ const reason=x.reason||'';
+ if(x.status==='HULL_FILTERED'){
+  if(/is stale/i.test(reason))return 'Atmesta · per vėlu';
+  if(/historical/i.test(reason))return 'Atmesta · sena žvakė';
+  if(/higher-timeframe conflict/i.test(reason))return 'Atmesta · tendencijos';
+  if(/Hull direction/i.test(reason))return 'Atmesta · HULL nesutapo';
+  if(/live price moved/i.test(reason))return 'Atmesta · kaina pakito';
+  return 'Atmesta pagal filtrus';
+ }
+ if(x.status==='BLOCKED'){
+  if(/trading paused/i.test(reason))return 'Neatidaryta · pauzė';
+  if(/cooldown/i.test(reason))return 'Neatidaryta · po uždarymo';
+  if(/max opened trades|capacity/i.test(reason))return 'Neatidaryta · limitas';
+  return 'Įėjimas užblokuotas';
+ }
+ return ({OPENED:x.confirmed==='BUY'?'Atidaryta LONG':'Atidaryta SHORT',POSITION_MANAGED:'Valdyta pozicija',POSITION_CLOSED_NO_REENTRY:'Pozicija uždaryta'})[x.status]||'';
+}
+function renderHullDetails(frames){
+ const rows=['5m','15m'].map(tf=>{
+  const x=frames?.[tf];
+  if(!x)return `<div class="shared-analysis-tf-card">${tf} · nėra duomenų</div>`;
+  const {pending,fresh,lagging}=hullState(x,tf);
+  const hullValue=x.hull==null?'—':fmtPrice(x.hull),alphaValue=x.alpha_trend==null?'—':fmtPrice(x.alpha_trend);
+  const outcome=hullOutcome(x);
+  return `<div class="shared-analysis-tf-card"><b>${tf} · ${hullCloseTime(x.candle_ts)} ${lagging?'<span class="pending">· duomenys vėluoja</span>':''}</b>
+   <div>HULL ${hullSideText(x.hull_direction)} · ${hullValue}</div>
+   <div>AlphaTrend ${hullSideText(x.label)} · ${alphaValue}</div>
+   <small>Žyma ${hullCloseTime(x.label_ts)} ${pending?'· laukiama kitos žvakės':''}<br>
+   Paskutinis patvirtinimas ${hullSideText(x.confirmed)} · ${hullCloseTime(x.confirmed_ts)} ${fresh?'· šioje žvakėje':''}
+   ${outcome?`<br>PAPER · ${outcome} · ${strategyEsc(x.reason||'')}`:''}</small></div>`;
+ }).join('');
+ return `<div class="hull-details">${rows}</div>`;
+}
 function renderSharedMarketAnalysis(bundle,mode='LATEST'){
+ const hullHtml=mode==='LATEST'?renderHullDetails(bundle?.hull_indicators):'';
  const a=bundle?.analysis||{};
  if(!a.available){
   const snap=bundle?.snapshot||null;
   const fmtSnap=(v)=>v===null||v===undefined||v===''?'—':Number.isFinite(Number(v))?Number(v).toFixed(4):'—';
-  return `<div class="shared-analysis-panel"><div class="shared-analysis-meta"><b>${strategyEsc(bundle?.symbol||a.symbol||'—')}</b><span>Šiam laikui nėra išsaugotų LENS filtrų</span></div><div class="shared-analysis-decision">Istorinių patvirtinimų neišgalvojame.${snap?`<br><b>Pagrindinės DB snapshot:</b> ${strategyEsc(strategyDate(snap.ts)||'—')} · kaina ${fmtSnap(snap.price)} · RSI ${fmtSnap(snap.rsi)} · ADX ${fmtSnap(snap.adx)} · MACD ${fmtSnap(snap.macd_hist)} · ATR ${fmtSnap(snap.atr)} · Volume ${fmtSnap(snap.volume_ratio)}x<br>${strategyEsc(snap.gate_reason||snap.rationale||'')}`:' Nėra ir pagrindinės DB snapshot šiam laikui.'}</div></div>`;
+  return `<div class="shared-analysis-panel"><div class="shared-analysis-meta"><b>${strategyEsc(bundle?.symbol||a.symbol||'—')}</b><span>Šiam laikui nėra išsaugotų LENS filtrų</span></div>${hullHtml}<div class="shared-analysis-decision">Istorinių patvirtinimų neišgalvojame.${snap?`<br><b>Pagrindinės DB snapshot:</b> ${strategyEsc(strategyDate(snap.ts)||'—')} · kaina ${fmtSnap(snap.price)} · RSI ${fmtSnap(snap.rsi)} · ADX ${fmtSnap(snap.adx)} · MACD ${fmtSnap(snap.macd_hist)} · ATR ${fmtSnap(snap.atr)} · Volume ${fmtSnap(snap.volume_ratio)}x<br>${strategyEsc(snap.gate_reason||snap.rationale||'')}`:' Nėra ir pagrindinės DB snapshot šiam laikui.'}</div></div>`;
  }
  const fmt=(v,d=1)=>v===null||v===undefined||v===''||!Number.isFinite(Number(v))?'—':Number(v).toFixed(d);
  const tf=a.timeframes||{},dec=bundle.decision||null,snap=bundle.snapshot||null,dirs=a.directions||{};
@@ -5130,14 +5276,14 @@ function renderSharedMarketAnalysis(bundle,mode='LATEST'){
   const filters=(d.filters||[]).slice().sort((x,y)=>(sharedLensOrder[x.key]??99)-(sharedLensOrder[y.key]??99));
   return `<div class="shared-analysis-direction"><div class="shared-analysis-direction-head"><b class="${dir==='LONG'?'shared-analysis-pass':'shared-analysis-reject'}">${dir}</b><span>${Number(d.passed||0)}/${Number(d.evaluated||0)} PASS</span></div>${filters.map(f=>`<details class="shared-analysis-filter"><summary><b>${strategyEsc(f.name||sharedLensLabels[f.key]||f.key)}</b><span class="${f.passed?'shared-analysis-pass':'shared-analysis-reject'}">${f.passed?'PASS':'REJECT'} · ${fmt(f.score,0)}%</span></summary><small>${strategyEsc(f.reason||'Paaiškinimas neišsaugotas.')}</small></details>`).join('')||'<div class="muted">Šiai krypčiai nėra išsaugotų filtrų.</div>'}</div>`;
  }).join('');
- const decisionHtml=dec?`<details class="shared-analysis-extra"><summary><b>AI / LOCAL sprendimas</b><span>${strategyEsc(dec.action||'—')} · ${dec.confidence===null||dec.confidence===undefined?'—':fmt(Number(dec.confidence)*100,0)+'%'} · ${strategyEsc(strategyDate(dec.ts)||'')}</span></summary><div class="shared-analysis-decision">${strategyEsc(dec.reason||'Sprendimo paaiškinimas neišsaugotas.')}</div></details>`:'';
+ const decisionHtml=dec?`<details class="shared-analysis-extra"><summary><b>Sprendimų žurnalas · ${strategyEsc(dec.source||"PAPER")}</b><span>${strategyEsc(dec.action||'—')} · ${['AI','LOCAL'].includes(dec.source)&&dec.confidence!=null?fmt(Number(dec.confidence)*100,0)+'% · ':''}${strategyEsc(strategyDate(dec.ts)||'')}</span></summary><div class="shared-analysis-decision">${strategyEsc(dec.reason||'Sprendimo paaiškinimas neišsaugotas.')}</div></details>`:'';
  const snapshotHtml=snap?`<details class="shared-analysis-extra"><summary><b>Rinkos snapshot</b><span>${strategyEsc(strategyDate(snap.ts)||'—')} · ${fmt(snap.price,6)}</span></summary><div class="shared-analysis-decision">RSI ${fmt(snap.rsi)} · ADX ${fmt(snap.adx)} · MACD ${fmt(snap.macd_hist,5)} · ATR ${fmt(snap.atr,6)} · Volume ${fmt(snap.volume_ratio,2)}x<br>${strategyEsc(snap.gate_reason||snap.rationale||'')}</div></details>`:'';
  const lensNotice=a.lens_version==='1.0'
   ?'<div class="shared-analysis-decision">Išsaugotas Lens 1.0 įėjimo įvertinimas: po 5 filtrus kiekvienai krypčiai. Lens 2.0 įėjimo metu nebuvo įvertintas (0/15 išsaugotų), todėl jo rezultatų nepriskiriame atgaline data.</div>'
   :a.lens_version==='INCOMPLETE'
    ?'<div class="shared-analysis-decision">Įėjimo Lens paketas nepilnas. Rodomi tik faktiškai išsaugoti filtrai; trūkstami filtrai nelaikomi įvertintais.</div>':'';
  const versionLabel=a.lens_version?` · Lens ${strategyEsc(a.lens_version)}`:'';
- return `<div class="shared-analysis-panel"><div class="shared-analysis-meta"><b>${strategyEsc(a.symbol||bundle.symbol||'—')}</b><span>${mode==='ENTRY'?'Analizė sandorio atidarymo metu':'Naujausia išsaugota analizė'}${versionLabel} · ${strategyEsc(strategyDate(a.candle_ts)||'—')}</span><span>LONG ${Number(dirs.LONG?.passed||0)}/${Number(dirs.LONG?.evaluated??15)} · SHORT ${Number(dirs.SHORT?.passed||0)}/${Number(dirs.SHORT?.evaluated??15)}</span></div>${lensNotice}<div class="shared-analysis-tf">${timeCards}</div><div class="shared-analysis-directions">${directionCards}</div>${decisionHtml}${snapshotHtml}</div>`;
+ return `<div class="shared-analysis-panel"><div class="shared-analysis-meta"><b>${strategyEsc(a.symbol||bundle.symbol||'—')}</b><span>${mode==='ENTRY'?'Analizė sandorio atidarymo metu':'Naujausia išsaugota analizė'}${versionLabel} · ${strategyEsc(strategyDate(a.candle_ts)||'—')}</span><span>LONG ${Number(dirs.LONG?.passed||0)}/${Number(dirs.LONG?.evaluated??15)} · SHORT ${Number(dirs.SHORT?.passed||0)}/${Number(dirs.SHORT?.evaluated??15)}</span></div>${lensNotice}${hullHtml}<div class="shared-analysis-tf">${timeCards}</div><div class="shared-analysis-directions">${directionCards}</div>${decisionHtml}${snapshotHtml}</div>`;
 }
 async function loadSharedMarketAnalysis(symbol,atTs,targetId,mode='LATEST'){
  const target=document.getElementById(targetId);if(!target)return;
@@ -5162,75 +5308,84 @@ async function openSharedMarketAnalysis(symbol){
  const nav=document.querySelector('.nav[data-page="analysisView"]');if(nav&&!nav.classList.contains('active'))nav.click();
  await loadSharedMarketAnalysis(sym,null,'analysisSharedPanel','LATEST');
 }
+function updateLivePortfolio(engine,positions){
+ const banner=document.getElementById('liveEngine');
+ banner.className='live-engine '+(engine==='RUNNING'?'green':'pending');
+ banner.textContent=({PAUSED:'Ⅱ Nauji įėjimai pristabdyti',RUNNING:'● PAPER veikia',STOPPED:'PAPER sustabdytas'})[engine]||'';
+ const next=new Map(positions.filter(p=>Number(p.qty)>0).map(p=>[p.symbol,[p.direction,p.strategy_timeframe].filter(Boolean).join(' · ')]));
+ if(next.size!==livePositions.size||[...next].some(([sym,value])=>livePositions.get(sym)!==value)){
+  livePositions=next;
+  renderLiveAnalysisTable();
+ }
+}
+function liveInterval(tf,x){
+ const {pending,fresh,lagging}=hullState(x,tf);
+ // An unconfirmed label must never inherit the preceding signal's PAPER decision.
+ const matches=x.label&&x.label===x.confirmed&&x.confirmed_ts>x.label_ts;
+ const result=matches?hullOutcome(x):'';
+ const recent=fresh&&!lagging&&matches;
+ const rejected=matches&&['BLOCKED','HULL_FILTERED'].includes(x.status);
+ const line=(content,title='',cls='')=>`<div class="live-line ${cls}" title="${strategyEsc(title)}">${content}</div>`;
+ const analyzedAt=Date.parse(x.analyzed_at||'');
+ const close=hullCloseTime(x.candle_ts,hullClock);
+ const labelTime=hullCloseTime(x.label_ts);
+ const label=x.label==='BUY'||x.label==='SELL'?`<span class="pill ${x.label}">${x.label}</span>`:'—';
+ const decision=pending?'Laukiama patvirtinimo':result||'—';
+ const reason=matches?`${hullCloseTime(x.confirmed_ts)} · ${x.reason||'Sprendimas neužfiksuotas'}`:'';
+ return {
+  recent,rejected,ts:x.label_ts||'',
+  analysis:line(Number.isFinite(analyzedAt)?hullAnalysisFormat.format(analyzedAt):'—',
+                tf+(Number.isFinite(analyzedAt)?' · analizė Lietuvos laiku':' · analizės laikas neužfiksuotas')),
+  cells:[
+   line(`<b class="interval">${tf}</b> ${close}${lagging?' <span class="pending" aria-label="Duomenys vėluoja">◷</span>':''}`,hullCloseTime(x.candle_ts)+(lagging?' · duomenys vėluoja':'')),
+   line(x.close==null?'—':fmtPrice(x.close),'Žvakės uždarymo kaina','live-price'),
+   line(hullSideText(x.hull_direction),x.hull==null?'':'HULL '+x.hull),
+   line(`${label} <small>${recent?'Naujas':x.label?labelTime:''}</small>`,`Žyma ${labelTime} · AlphaTrend ${x.alpha_trend??'—'}`),
+   line(decision,reason,pending?'pending':!result?'muted':x.status==='OPENED'?'green':rejected?'pending':'live-result'),
+  ]
+ };
+}
 function renderLiveAnalysisTable(){
  const body=document.getElementById('decisions');if(!body)return;
- const groups=new Map();
- (liveAnalysisReviews||[]).forEach(item=>{
-  const key=[item.candle_ts,item.symbol].join('|');
-  if(!groups.has(key))groups.set(key,{ts:item.candle_ts,symbol:item.symbol,long:[],short:[]});
-  const g=groups.get(key);(String(item.direction).toUpperCase()==='LONG'?g.long:g.short).push(item);
- });
- const latestBySymbol=new Map();
- for(const g of groups.values()){
-  const prev=latestBySymbol.get(g.symbol);
-  if(!prev||String(g.ts)>String(prev.ts))latestBySymbol.set(g.symbol,g);
- }
- const decisionsBySymbol=new Map();
- (liveAnalysisDecisions||[]).forEach(x=>{
-  const sym=String(x.symbol||'').toUpperCase();if(!sym)return;
-  const old=decisionsBySymbol.get(sym);if(!old||String(x.ts||'')>String(old.ts||''))decisionsBySymbol.set(sym,x);
- });
- const allSymbols=new Set([...latestBySymbol.keys(),...decisionsBySymbol.keys()]);
+ const search=document.getElementById('liveSymbolFilter').value.trim().toUpperCase();
+ const filter=document.getElementById('liveResultFilter').value;
+ const markets=new Set([...Object.keys(liveHullFrames),...livePositions.keys()]);
  const rows=[];
- const lensNames=sharedLensLabels;
- const trendLabel=v=>({BULLISH:'BULLISH',BEARISH:'BEARISH',MIXED:'MIXED',UNAVAILABLE:'NĖRA'}[String(v||'UNKNOWN').toUpperCase()]||'NĖRA');
- const sideInfo=items=>{const arr=(items||[]).slice().sort((a,b)=>(sharedLensOrder[a.lens_key]??99)-(sharedLensOrder[b.lens_key]??99)),passed=arr.filter(x=>x.passed);return {total:arr.length,passed:passed.length,items:passed.map(x=>lensNames[x.lens_key]||x.lens_key),rejected:arr.filter(x=>!x.passed).map(x=>lensNames[x.lens_key]||x.lens_key),score:arr.length?arr.reduce((a,x)=>a+(Number(x.score)||0),0)/arr.length:0};};
- for(const sym of allSymbols){
-  const g=latestBySymbol.get(sym)||{ts:null,symbol:sym,long:[],short:[]};
-  const long=sideInfo(g.long),short=sideInfo(g.short),decision=decisionsBySymbol.get(sym)||null;
-  const scanTs=Date.parse(g.ts||'')||0,decisionTs=Date.parse((decision||{}).ts||'')||0;
-  const linked=!!decision&&(!scanTs||!decisionTs||Math.abs(decisionTs-scanTs)<=60*60*1000);
-  const d=linked?decision:null;
-  const metricSource=(g.long[0]&&g.long[0].metrics)||(g.short[0]&&g.short[0].metrics)||{};
-  const tf=metricSource.timeframes||{};
-  const t15=trendLabel((tf['15m']||{}).trend||metricSource.trend_15m);
-  const t1=trendLabel((tf['1h']||{}).trend||metricSource.trend_1h);
-  const t4=trendLabel((tf['4h']||{}).trend||metricSource.trend_4h);
-  const tfTooltip=['15m','1h','4h'].map(k=>{const v=tf[k]||{};const n=z=>z===null||z===undefined||!Number.isFinite(Number(z))?'—':Number(z).toFixed(1);return `${k}: ${trendLabel(v.trend)} · RSI ${n(v.rsi)} · ADX ${n(v.adx)} · MACD ${n(v.macd_hist)} · Vol ${n(v.volume_ratio)}x`;}).join(' | ');
-  const best=long.passed>short.passed?'LONG':short.passed>long.passed?'SHORT':(d&&String(d.action||'').toUpperCase()==='BUY'?'LONG':d&&String(d.action||'').toUpperCase()==='SELL'?'SHORT':'MIXED');
-  const action=d?String(d.action||'HOLD').toUpperCase():'ANALYSIS';
-  const source=d?String(d.source||'AI').toUpperCase():'SCAN';
-  const sourceClass=source==='LOCAL'?'local':source==='POSITION'?'position':source==='SCAN'?'position':'ai';
-  const confidence=d&&d.confidence!==null&&d.confidence!==undefined&&Number.isFinite(Number(d.confidence))?`${(Number(d.confidence)*100).toFixed(0)}% <small>${source==='POSITION'?'TECH':'AI'}</small>`:`L ${long.passed}/${long.total||15} · S ${short.passed}/${short.total||15}`;
-  const opened=d&&d.status==='Opened';
-  const blocked=!!(d&&(/Blocked: Max opened trades/i.test(String(d.block_reason||''))||/Blocked: Max opened trades/i.test(String(d.gate_reason||''))||/Blocked: Max opened trades/i.test(String(d.reason||''))));
-  const status=d?(blocked?String(d.block_reason||d.gate_reason||'Blocked: Max opened trades'):(action==='BUY'||action==='SELL'?(opened?'Opened':'Neatidaryta'):action==='UPDATE'?(d.status||'Atnaujinta'):'HOLD')):(Math.max(long.passed,short.passed)>0?'Patvirtinimai':'Stebėti');
-  const qualityDir=best==='LONG'?long:best==='SHORT'?short:null;
-  const passedNames=[...new Set([...(qualityDir||{}).items||[]])];
-  const rejectedNames=[...new Set([...(long.rejected||[]),...(short.rejected||[])])];
-  const shortSummary=`<div class="live-analysis-short" title="${strategyEsc(tfTooltip)}"><div class="tf-line">15m <b>${t15}</b> · 1h <b>${t1}</b> · 4h <b>${t4}</b></div><div class="filter-line">LONG ${long.passed}/${long.total||15} · SHORT ${short.passed}/${short.total||15}${passedNames.length?` · PASS: ${strategyEsc(passedNames.slice(0,3).join(', '))}`:''}${rejectedNames.length?` · ATMESTA: ${strategyEsc(rejectedNames.slice(0,3).join(', '))}`:''}</div></div>`;
-  const price=d&&d.price?d.price:(metricSource.price||(tf['15m']||{}).close);
-  const timestamp=g.ts||(d&&d.ts)||'';
-  const rawSummary=(d&&(d.analysis_summary||d.reason))?String(d.analysis_summary||d.reason).replace(/[<>&]/g,' ').slice(0,220):'';
-  rows.push({ts:timestamp,html:`<tr class="market-analysis-click-row" data-market-symbol="${strategyEsc(sym)}" title="Atidaryti išsamią valiutos analizę"><td>${timestamp?fmtTime(timestamp):'—'}</td><td><b>${strategyEsc(sym)}</b></td><td><span class="source-pill ${sourceClass}">${strategyEsc(source)}</span></td><td><span class="pill ${action==='BUY'?'BUY':action==='SELL'?'SELL':'HOLD'}">${strategyEsc(d?action:best)}</span></td><td>${confidence}</td><td>${price?fmtPrice(price):'—'}</td><td><span class="pill ${blocked?'HOLD':opened?'BUY':Math.max(long.passed,short.passed)>=2?'BUY':'HOLD'}" title="${strategyEsc(blocked?status:'')}">${strategyEsc(blocked?status:status)}</span></td><td>${shortSummary}${rawSummary?`<div class="filter-line" title="AI / LOCAL paaiškinimas">${strategyEsc(rawSummary)}</div>`:''}</td></tr>`});
+ for(const sym of markets){
+  const position=livePositions.get(sym);
+  if(!sym.includes(search)||(filter==='open'&&!position))continue;
+  const frames=liveHullFrames[sym]||{};
+  const intervals=['5m','15m'].map(tf=>liveInterval(tf,frames[tf]||{}));
+  if(filter==='new'&&!intervals.some(x=>x.recent))continue;
+  if(filter==='rejected'&&!intervals.some(x=>x.rejected))continue;
+  const cells=intervals[0].cells.map((cell,i)=>`<td>${cell}${intervals[1].cells[i]}</td>`).join('');
+  const symbol=strategyEsc(sym);
+  const active=position?`<span class="live-position">Atvira · ${strategyEsc(position)}</span>`:'';
+  const ts=intervals[0].ts>intervals[1].ts?intervals[0].ts:intervals[1].ts;
+  rows.push({ts,sym,html:`<tr class="market-analysis-click-row" tabindex="0" data-market-symbol="${symbol}" title="Atidaryti išsamią analizę · 15m / 1h / 4h ir LENS"><td>${intervals[0].analysis}${intervals[1].analysis}</td><td><b>${symbol}</b>${active}</td>${cells}</tr>`});
  }
- rows.sort((a,b)=>String(b.ts).localeCompare(String(a.ts)));
- body.innerHTML=rows.map(x=>x.html).join('')||'<tr><td colspan="8">Laukiama visų tinkamų rinkų 15m / 1h / 4h analizės.</td></tr>';
- const count=document.getElementById('decisionCount');if(count)count.textContent=`${rows.length} rinkų`;
- const meta=document.getElementById('liveAnalysisMeta');
- if(meta){const m=liveAnalysisScanMeta||{},p=m.scan_status||{};const total=Number(p.total_symbols||0),scanned=Number(p.scanned_symbols||m.scan_symbols_last_candle||latestBySymbol.size),pct=Number(p.progress_pct||0),ready=Number(p.last_batch_ready_symbols||0),batch=Number(p.last_batch_size||0);const scope=p.scan_scope||m.scan_scope||'Visos aktyvios kripto USDT perpetual rinkos';const cap=Number(p.open_positions||0),max=Number(p.max_open_positions||8);const capText=cap>=max?` · Įėjimų limitas pilnas ${cap}/${max} – analizė tęsiama`:` · Atviros pozicijos ${cap}/${max}`;const batchText=batch?` · paskutinė partija ${ready}/${batch} paruošta`:'';meta.innerHTML=`<span>${strategyEsc(scope)} · ${scanned}/${total||'—'} šiame cikle (${pct.toFixed(0)}%)${batchText} · 15m įėjimas / 1h kryptis / 4h režimas${capText} · paskutinis pilnas ciklas ${strategyEsc(strategyDate(p.last_cycle_completed_at)||'dar neužbaigtas')}</span><span class="live-scan-badge" id="liveLensScanBadge">${Number(p.workers||m.scan_workers||4)} WORKERS</span>`;}
+ rows.sort((a,b)=>b.ts.localeCompare(a.ts)||a.sym.localeCompare(b.sym));
+ body.innerHTML=rows.map(x=>x.html).join('')||`<tr><td colspan="7">${markets.size?'Filtrą atitinkančių rinkų nėra.':'Laukiama HULL duomenų…'}</td></tr>`;
+ document.getElementById('decisionCount').textContent=`Rinkos ${rows.length} / ${markets.size}`;
 }
-async function loadLiveLensDashboard(){
- if(liveLensLoadInFlight)return;
- liveLensLoadInFlight=true;
+document.getElementById('liveSymbolFilter')?.addEventListener('input',renderLiveAnalysisTable);
+document.getElementById('liveResultFilter')?.addEventListener('change',renderLiveAnalysisTable);
+document.getElementById('decisions')?.addEventListener('keydown',event=>{
+ if(event.key==='Enter')event.target.closest('tr[data-market-symbol]')?.click();
+});
+async function loadLiveHull(){
+ if(liveHullLoading)return;
+ liveHullLoading=true;
  try{
-  const response=await fetch('/api/analysis/quality',{cache:'no-store'}),data=await response.json();
-  if(!response.ok||data.ok!==true)throw new Error(data.error||`HTTP ${response.status}`);
-  liveAnalysisReviews=data.recent_lens_reviews||[];liveAnalysisScanMeta=data;
+  const response=await fetch('/api/analysis/hull',{cache:'no-store'});
+  if(!response.ok)throw new Error('HTTP '+response.status);
+  const data=await response.json();
+  liveHullFrames=data.hull_indicators||{};
   renderLiveAnalysisTable();
  }catch(error){
-  const meta=document.getElementById('liveAnalysisMeta');if(meta)meta.textContent=`Nepavyko atnaujinti daugialaikės analizės: ${strategyEsc(error.message)}`;
- }finally{liveLensLoadInFlight=false;}
+  document.getElementById('decisionCount').textContent='HULL duomenų atnaujinti nepavyko';
+  console.warn('HULL duomenų nepavyko atnaujinti',error);
+ }finally{liveHullLoading=false;}
 }
 document.getElementById('decisions')?.addEventListener('click',event=>{const row=event.target.closest('tr[data-market-symbol]');if(row)openSharedMarketAnalysis(row.dataset.marketSymbol);});
 document.getElementById('fullDecisions')?.addEventListener('click',event=>{const row=event.target.closest('tr[data-market-symbol]');if(row)openSharedMarketAnalysis(row.dataset.marketSymbol);});
@@ -5267,10 +5422,10 @@ function renderUnifiedAnalysisTable(){
   const metricSource=(latestReview?.metrics)||allReviews.slice().sort((a,b)=>String(b.candle_ts||'').localeCompare(String(a.candle_ts||'')))[0]?.metrics||{};
   const tf=metricSource.timeframes||{};
   const tfText=['15m','1h','4h'].map(k=>`${k} ${trendLabel((tf[k]||{}).trend||metricSource[`trend_${k.replace('m','m')}`])}`).join(' · ');
-  const source=String(decision?.source||'SCAN').toUpperCase(),sourceClass=source==='LOCAL'?'local':source==='POSITION'?'position':source==='SCAN'?'position':'ai';
+  const source=String(decision?.source||'SCAN').toUpperCase(),sourceClass=source==='LOCAL'?'local':source==='AI'?'ai':'position';
   const action=String(decision?.action||'HOLD').toUpperCase();
   const status=decision?(decision.block_reason||decision.gate_reason||decision.status||'—'):(Math.max(long.passed,short.passed)>0?'Analizuota':'Stebima');
-  const confidence=decision&&decision.confidence!==null&&decision.confidence!==undefined&&Number.isFinite(Number(decision.confidence))?`${(Number(decision.confidence)*100).toFixed(0)}%`:'—';
+  const confidence=decision&&['AI','LOCAL'].includes(source)&&decision.confidence!==null&&decision.confidence!==undefined&&Number.isFinite(Number(decision.confidence))?`${(Number(decision.confidence)*100).toFixed(0)}%`:'—';
   const price=decision?.price||metricSource.price||tf['15m']?.close;
   const lensCell=(v)=>`<div class="ai-lens-side"><b class="${v.passed?'pass':'reject'}">${v.passed}/${v.total||15} PASS</b><small>${v.names.length?'PASS: '+v.names.join(', '):'PASS: —'}</small><small>${v.rejects.length?'REJECT: '+v.rejects.join(', '):'REJECT: —'}</small></div>`;
   const reasons=[decision?.analysis_summary||decision?.reason||'',long.rejects.length?`LONG atmesta: ${long.rejects.join(', ')}`:'',short.rejects.length?`SHORT atmesta: ${short.rejects.join(', ')}`:''].filter(Boolean).join(' · ');
@@ -5286,7 +5441,7 @@ async function loadAnalysisQuality(){
  try{
   const response=await fetch('/api/analysis/quality',{cache:'no-store'}),data=await response.json();
   if(!response.ok||data.ok!==true)throw new Error(data.error||`HTTP ${response.status}`);
-  liveAnalysisReviews=data.recent_lens_reviews||[];liveAnalysisScanMeta=data;
+  liveAnalysisReviews=data.recent_lens_reviews||[];
   const lenses=data.signal_lenses||[];
   summary.innerHTML=lenses.map(l=>{
    const pnl=Number(l.realized_pnl||0),passRate=l.pass_rate_pct==null?'—':Number(l.pass_rate_pct).toFixed(1)+'%';
@@ -5429,7 +5584,7 @@ document.querySelectorAll('.nav[data-page]').forEach(n=>n.addEventListener('clic
  document.querySelectorAll('.nav[data-page]').forEach(x=>x.classList.remove('active'));
  document.querySelectorAll('.page').forEach(x=>x.classList.remove('active'));
  n.classList.add('active');document.getElementById(n.dataset.page).classList.add('active');
- if(n.dataset.page==='dashboardView'){if(marketChart) marketChart.timeScale().fitContent();loadLiveLensDashboard();}
+ if(n.dataset.page==='dashboardView'){if(marketChart) marketChart.timeScale().fitContent();loadLiveHull();}
  if(n.dataset.page==='aiSettingsView') loadAISettings();
  if(n.dataset.page==='strategiesView')loadStrategies();
  if(n.dataset.page==='marketsView') loadHullSettings();
@@ -5498,8 +5653,8 @@ document.getElementById('saveAISettings').onclick=async()=>{
  try{const r=await fetch('/api/ai-settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const d=await r.json();if(!r.ok)throw Error(d.error||'Nepavyko išsaugoti');msg.textContent='AI nustatymai išsaugoti. Dienos limitas bus $'+Number(d.ai_settings.daily_budget_usd).toFixed(2)+'.'+(d.requires_restart?' Spausk Paleisti / pritaikyti, kad pakeitimai įsigaliotų.':' Paleisk botą, kad nustatymai būtų pritaikyti.');loadAISettings();}catch(e){msg.textContent=e.message}
 };
 document.querySelectorAll('[data-equity-range]').forEach(btn=>btn.addEventListener('click',()=>loadEquityRange(btn.dataset.equityRange)));
-initCharts();startBybitWebSocket();loadEquityRange('ALL');loadMarketConfig().then(()=>loadMarket());loadAISettings();refresh();loadLiveLensDashboard();setInterval(refresh,3000);
-setInterval(()=>{const active=document.querySelector('.page.active');if(active?.id==='strategiesView')loadStrategies();else if(active?.id==='analysisView')loadAnalysisPage();else if(active?.id==='dashboardView')loadLiveLensDashboard();else if(active?.id==='monitoringView')loadMonitoring();},15000);
+initCharts();startBybitWebSocket();loadEquityRange('ALL');loadMarketConfig().then(()=>loadMarket());loadAISettings();refresh();loadLiveHull();setInterval(refresh,3000);
+setInterval(()=>{const active=document.querySelector('.page.active');if(active?.id==='strategiesView')loadStrategies();else if(active?.id==='analysisView')loadAnalysisPage();else if(active?.id==='dashboardView')loadLiveHull();else if(active?.id==='monitoringView')loadMonitoring();},15000);
 
 // Grafana-style panel layout: drag by the ⠿ handle, resize from bottom-right.
 // Layout is saved locally in this browser and can be reset from the toolbar.

@@ -68,7 +68,6 @@ _ticker_change_24h = {}
 _ticker_cache_at = 0.0
 _lens_market_data_cache = {}
 _lens_market_data_lock = threading.Lock()
-_hull_5m_first_sweep_complete = threading.Event()
 _risk_limit_cache = {}  # symbol -> (fetched_at, normalized risk tiers)
 _instrument_size_rules = {}  # symbol -> Bybit min notional / qty step / max market qty
 RISK_LIMIT_CACHE_SECONDS = max(60, int(os.getenv("RISK_LIMIT_CACHE_SECONDS", "900")))
@@ -291,6 +290,12 @@ def db():
         created_at TEXT NOT NULL,
         UNIQUE(strategy_key,symbol,candle_ts)
     )""")
+    con.execute("""CREATE TABLE IF NOT EXISTS hull_live_indicators (
+        strategy_key TEXT NOT NULL, symbol TEXT NOT NULL, timeframe TEXT NOT NULL,
+        candle_ts TEXT NOT NULL, hull_direction TEXT, hull REAL, alpha_trend REAL,
+        label TEXT, label_ts TEXT, confirmed TEXT, confirmed_ts TEXT,
+        PRIMARY KEY(symbol,timeframe)
+    )""")
     con.execute("""CREATE TABLE IF NOT EXISTS hull_market_candles (
         strategy_key TEXT NOT NULL,
         symbol TEXT NOT NULL,
@@ -464,6 +469,11 @@ def _bybit_get(path, params=None, timeout=20):
     cache_key = (path, tuple(sorted((str(k), str(v)) for k, v in params.items())))
     now = time.time()
     if is_kline:
+        # A cached response may contain a still-forming last bar. Never reuse
+        # that response as a completed candle on the other side of a close.
+        interval = str((params or {}).get("interval", ""))
+        period = int(interval) * 60 if interval.isdecimal() else 86400
+        cache_key += (int(now // max(period, 1)),)
         cached = _bybit_kline_cache.get(cache_key)
         if cached and now - cached[0] < BYBIT_KLINE_CACHE_SECONDS:
             return cached[1]
@@ -1215,27 +1225,31 @@ def _hull_scan_symbols(candidate_symbols, symbol_limit, open_symbols):
     ))
 
 
-def _hull_fetch_candles_parallel(symbols, timeframe):
-    """Fetch a scan batch concurrently while honoring the shared Bybit request limiter."""
-    symbols = list(dict.fromkeys(str(symbol).strip().upper() for symbol in symbols if str(symbol).strip()))
+def _hull_scan_parallel(symbols, timeframe, cfg, latest):
+    """Fetch and analyse each market in one worker. Only PAPER execution is serialized."""
+    analyse = {"5m": _hull_scan_5m_symbol, "15m": _hull_scan_15m_symbol}[timeframe]
+    symbols = list(dict.fromkeys(str(s).strip().upper() for s in symbols if str(s).strip()))
     if not symbols:
-        return {}
-    results = {}
+        return 0
+
+    def scan(symbol):
+        bars = candles(symbol, timeframe)
+        analyse(symbol, bars, cfg, latest.get(symbol))
+
+    # Submit open positions first. A slow fetch or MTF check only occupies its
+    # own worker. Futures retain no candle frames once analysis has finished.
     with ThreadPoolExecutor(
         max_workers=min(ANALYSIS_WORKERS, len(symbols)),
         thread_name_prefix=f"hull-{timeframe}",
     ) as pool:
-        futures = {
-            pool.submit(candles, symbol, timeframe): symbol
-            for symbol in symbols
-        }
+        futures = {pool.submit(scan, symbol): symbol for symbol in symbols}
         for future in as_completed(futures):
-            symbol = futures[future]
             try:
-                results[symbol] = future.result()
+                future.result()
             except Exception as exc:
-                results[symbol] = exc
-    return results
+                logging.warning("%s Hull+AlphaTrend %s PAPER scan failed: %s",
+                                futures[future], timeframe, exc)
+    return len(symbols)
 
 
 def _hull_scan_cadence_seconds(poll_seconds, timeframe_seconds):
@@ -1248,17 +1262,246 @@ def _hull_monitor_sleep_seconds(
     started_monotonic, cadence_seconds, timeframe_seconds,
     phase_offset_seconds=0, now_epoch=None, now_monotonic=None,
 ):
-    """Wait for the next candle-aligned scan slot after the configured minimum cadence."""
+    """Anchor to the candle boundary so startup jitter cannot skip the next bar."""
     now_epoch = time.time() if now_epoch is None else float(now_epoch)
     now_monotonic = time.monotonic() if now_monotonic is None else float(now_monotonic)
     timeframe_seconds = max(1, int(timeframe_seconds))
     elapsed = max(0.0, now_monotonic - float(started_monotonic))
-    earliest = now_epoch + max(0.0, int(cadence_seconds) - elapsed)
-    next_slot = (
-        math.ceil((earliest - int(phase_offset_seconds)) / timeframe_seconds)
-        * timeframe_seconds + int(phase_offset_seconds)
+    boundary = math.floor((now_epoch - elapsed) / timeframe_seconds) * timeframe_seconds
+    next_slot = boundary + int(cadence_seconds) + int(phase_offset_seconds) + 2
+    # A late startup or an overrun catches up without running overlapping sweeps.
+    return max(5.0, next_slot - now_epoch)
+
+
+def _hull_scan_5m_symbol(symbol, raw5, hull_settings, stored_ts):
+    latest_close_time = int(raw5.iloc[-1].close_time)
+    if stored_ts:
+        stored_close_time = int(datetime.fromisoformat(stored_ts).timestamp() * 1000)
+        new_bars = raw5[raw5.close_time.astype("int64") > stored_close_time]
+    else:
+        new_bars = raw5.tail(1)
+    if new_bars.empty:
+        return
+    frame5 = features(raw5)
+    feature_rows = {
+        int(row.close_time): row
+        for row in frame5.itertuples(index=False)
+    }
+    for _, candle in new_bars.iterrows():
+        close_time = int(candle.close_time)
+        last5 = _hull_alpha_feature_row(raw5, close_time, feature_rows)
+        if last5 is None:
+            signal = {
+                "direction": None, "passed": False,
+                "reason": "Historical 5m candle has insufficient warm-up for indicators.",
+                "timeframe_trends": {},
+            }
+        else:
+            signal = {
+                "direction": None, "passed": False,
+                "reason": "No confirmed AlphaTrend label on this closed 5m candle.",
+                "timeframe_trends": {},
+            }
+        if close_time == latest_close_time:
+            signal_rows = hull_alpha_strategy.indicator_signals(
+                raw5,
+                hma_length=hull_settings["hull_hma_length"],
+                hma_multiplier=hull_settings["hull_hma_multiplier"],
+                alpha_multiplier=hull_settings["hull_alpha_multiplier"],
+                alpha_period=hull_settings["hull_alpha_period"],
+            )
+            signal = hull_alpha_strategy.evaluate_indicator_rows(
+                signal_rows, {}, require_mtf_alignment=False,
+            )
+            if signal["direction"]:
+                # Do not spend shared API slots on confirmation after expiry.
+                # Check the age again below in case the MTF requests ran long.
+                deadline = close_time / 1000.0 + hull_settings["hull_5m_max_entry_delay_seconds"]
+                if hull_settings["hull_5m_require_mtf_alignment"] and time.time() <= deadline:
+                    try:
+                        raw15 = candles(symbol, "15m")
+                        raw15 = raw15[
+                            raw15.close_time.astype("int64") <= close_time
+                        ].reset_index(drop=True)
+                        frame15 = features(raw15)
+                        mtf = higher_timeframe_context(symbol, close_time)
+                        timeframe_trends = {
+                            "15m": _hull_alpha_15m_trend(frame15),
+                            "1h": str((mtf or {}).get("1h", {}).get("trend") or "UNKNOWN").upper(),
+                            "4h": str((mtf or {}).get("4h", {}).get("trend") or "UNKNOWN").upper(),
+                        }
+                    except Exception as context_error:
+                        signal["passed"] = False
+                        signal["reason"] = f"Higher-timeframe confirmation unavailable: {context_error}"
+                        logging.warning(
+                            "%s Hull+AlphaTrend MTF confirmation unavailable: %s",
+                            symbol, context_error,
+                        )
+                    else:
+                        signal = hull_alpha_strategy.evaluate_indicator_rows(
+                            signal_rows, timeframe_trends,
+                        )
+                age_seconds = max(0.0, time.time() - close_time / 1000.0)
+                if age_seconds > hull_settings["hull_5m_max_entry_delay_seconds"]:
+                    signal["passed"] = False
+                    signal["reason"] = (
+                        f"Closed 5m signal is stale ({age_seconds:.0f}s old; "
+                        f"limit {hull_settings['hull_5m_max_entry_delay_seconds']}s)."
+                    )
+            signal["live_indicators"] = hull_alpha_strategy.live_indicators(raw5, signal_rows)
+        signal_close = float(candle.close)
+        if last5 is None:
+            atr = max(
+                float(candle.high) - float(candle.low),
+                signal_close * 1e-8,
+            )
+            features5 = {
+                "atr": atr,
+                "rsi": 50.0,
+                "adx": 0.0,
+                "volume_ratio": 1.0,
+                "ema20_distance_pct": 0.0,
+                "entry_price": signal_close,
+            }
+        else:
+            atr = float(last5.atr)
+            features5 = {
+                "atr": atr,
+                "rsi": float(last5.rsi),
+                "adx": float(last5.adx),
+                "volume_ratio": float(last5.volume) / max(float(last5.vol_sma20), 1e-12),
+                "ema20_distance_pct": abs(signal_close - float(last5.ema20)) / signal_close * 100.0,
+                "entry_price": signal_close,
+            }
+        if signal.get("direction") and signal.get("passed"):
+            try:
+                execution_price = live_price(symbol)
+                entry_gap_atr = abs(execution_price - signal_close) / atr
+                if entry_gap_atr > hull_settings["hull_5m_max_entry_gap_atr"]:
+                    signal["passed"] = False
+                    signal["reason"] = (
+                        f"Live price moved {entry_gap_atr:.2f} ATR from the confirmed 5m close; "
+                        f"limit {hull_settings['hull_5m_max_entry_gap_atr']:.2f} ATR."
+                    )
+                else:
+                    features5["entry_price"] = execution_price
+            except Exception as price_error:
+                signal["passed"] = False
+                signal["reason"] = f"Live entry price unavailable: {price_error}"
+        candle_ts = datetime.fromtimestamp(
+            close_time / 1000.0, tz=timezone.utc
+        ).isoformat()
+        result = process_hull_main_candle(
+            strategy_forward.HULL_ALPHA_5M_KEY, symbol, candle_ts,
+            ohlc={
+                "open": float(candle.open), "high": float(candle.high),
+                "low": float(candle.low), "close": signal_close,
+            },
+            features=features5, signal=signal,
+        )
+        if result.get("signal"):
+            logging.info(
+                "%s Hull+AlphaTrend 5m main PAPER | direction=%s status=%s | %s",
+                symbol, signal["direction"], result.get("status"), signal["reason"],
+            )
+
+
+def _hull_scan_15m_symbol(symbol, raw15, cfg, stored_ts):
+    key = strategy_forward.HULL_ALPHA_15M_KEY
+    close_times = raw15["close_time"].astype("int64")
+    latest_close_time = int(close_times.iloc[-1])
+    if stored_ts:
+        stored_close_time = int(datetime.fromisoformat(stored_ts).timestamp() * 1000)
+        new_bars = raw15[close_times > stored_close_time]
+    else:
+        new_bars = raw15.tail(1)
+    if new_bars.empty:
+        return
+    signal_rows = hull_alpha_strategy.indicator_signals(
+        raw15,
+        hma_length=cfg["hull_hma_length"],
+        hma_multiplier=cfg["hull_hma_multiplier"],
+        alpha_multiplier=cfg["hull_alpha_multiplier"],
+        alpha_period=cfg["hull_alpha_period"],
     )
-    return max(5.0, next_slot + 2.0 - now_epoch)
+    for candle_index in new_bars.index:
+        candle = raw15.loc[candle_index]
+        close_time = int(candle["close_time"])
+        indicator = signal_rows.loc[candle_index]
+        atr_value = float(indicator["atr"]) if pd.notna(indicator["atr"]) else 0.0
+        direction = (
+            "LONG" if bool(indicator["confirmed_buy"])
+            else "SHORT" if bool(indicator["confirmed_sell"])
+            else None
+        )
+        hull_direction = (
+            "LONG" if bool(indicator["hull_up"])
+            else "SHORT" if bool(indicator["hull_down"])
+            else None
+        )
+        passed = direction is not None and hull_direction == direction
+        reason = (
+            "AlphaTrend label and Hull direction aligned; no MTF gate."
+            if passed else
+            f"AlphaTrend {direction}; Hull direction {hull_direction or 'FLAT'} conflicts."
+            if direction else
+            "No confirmed AlphaTrend label on this closed 15m candle."
+        )
+        latest = close_time == latest_close_time
+        age_seconds = max(0.0, time.time() - close_time / 1000.0)
+        if not np.isfinite(atr_value) or atr_value <= 0:
+            passed = False
+            direction = None
+            atr_value = max(
+                float(candle["high"]) - float(candle["low"]),
+                float(candle["close"]) * 1e-8,
+            )
+            reason = "15m AlphaTrend ATR warm-up is incomplete."
+        elif passed and not latest:
+            passed = False
+            reason = "Historical 15m signal not entered; only the newest closed candle is eligible."
+        elif passed and age_seconds > cfg["hull_15m_max_entry_delay_seconds"]:
+            passed = False
+            reason = (
+                f"Closed 15m signal is stale ({age_seconds:.0f}s old; "
+                f"limit {cfg['hull_15m_max_entry_delay_seconds']}s)."
+            )
+
+        entry_price = float(candle["close"])
+        if passed:
+            try:
+                entry_price = live_price(symbol)
+            except Exception as price_error:
+                passed = False
+                reason = f"Live PAPER entry price unavailable: {price_error}"
+        result = process_hull_main_candle(
+            key, symbol, datetime.fromtimestamp(
+                close_time / 1000.0, tz=timezone.utc
+            ).isoformat(),
+            ohlc={
+                "open": float(candle["open"]),
+                "high": float(candle["high"]),
+                "low": float(candle["low"]),
+                "close": float(candle["close"]),
+            },
+            features={
+                "atr": atr_value,
+                "entry_price": entry_price,
+            },
+            signal={
+                "direction": direction,
+                "passed": passed,
+                "reason": reason,
+                "hull_direction": hull_direction,
+                "live_indicators": hull_alpha_strategy.live_indicators(raw15, signal_rows)
+                if latest else None,
+            },
+        )
+        if result.get("signal"):
+            logging.info(
+                "%s Hull+AlphaTrend 15m main PAPER | direction=%s status=%s | %s",
+                symbol, direction, result.get("status"), reason,
+            )
 
 
 def _hull_alpha_paper_monitor():
@@ -1269,159 +1512,16 @@ def _hull_alpha_paper_monitor():
         scanned = 0
         try:
             cfg = strategy_forward.load_config()
-            hull_settings = cfg
-            poll_seconds = hull_settings["hull_5m_poll_seconds"]
+            poll_seconds = cfg["hull_5m_poll_seconds"]
             _, candidates = configured_scan_universe()
             enabled = cfg["enabled"].get(strategy_forward.HULL_ALPHA_5M_KEY, True)
             scan_state = hull_main_scan_state(strategy_forward.HULL_ALPHA_5M_KEY)
             eligible = _hull_scan_symbols(
-                candidates, hull_settings["hull_5m_symbol_limit"], scan_state["open_symbols"],
+                candidates, cfg["hull_5m_symbol_limit"], scan_state["open_symbols"],
             ) if enabled else []
-            candle_frames = _hull_fetch_candles_parallel(eligible, "5m")
-            for symbol in eligible:
-                scanned += 1
-                try:
-                    raw5 = candle_frames.get(symbol)
-                    if isinstance(raw5, Exception):
-                        raise raw5
-                    if raw5 is None:
-                        raise RuntimeError("5m Bybit candles were not prefetched.")
-                    frame5 = features(raw5)
-                    feature_rows = {
-                        int(row.close_time): row
-                        for row in frame5.itertuples(index=False)
-                    }
-                    latest_close_time = int(raw5.iloc[-1].close_time)
-                    stored_ts = scan_state["latest"].get(symbol)
-                    if stored_ts:
-                        stored_close_time = int(datetime.fromisoformat(stored_ts).timestamp() * 1000)
-                        new_bars = raw5[raw5.close_time.astype("int64") > stored_close_time]
-                    else:
-                        new_bars = raw5.tail(1)
-                    for _, candle in new_bars.iterrows():
-                        close_time = int(candle.close_time)
-                        last5 = _hull_alpha_feature_row(raw5, close_time, feature_rows)
-                        if last5 is None:
-                            signal = {
-                                "direction": None, "passed": False,
-                                "reason": "Historical 5m candle has insufficient warm-up for indicators.",
-                                "timeframe_trends": {},
-                            }
-                        else:
-                            signal = {
-                                "direction": None, "passed": False,
-                                "reason": "No confirmed AlphaTrend label on this closed 5m candle.",
-                                "timeframe_trends": {},
-                            }
-                        if enabled and close_time == latest_close_time:
-                            raw_signal = hull_alpha_strategy.evaluate_closed_signal(
-                                raw5[raw5.close_time.astype("int64") <= close_time],
-                                {"15m": "UNKNOWN", "1h": "UNKNOWN", "4h": "UNKNOWN"},
-                                hma_length=hull_settings["hull_hma_length"],
-                                hma_multiplier=hull_settings["hull_hma_multiplier"],
-                                alpha_multiplier=hull_settings["hull_alpha_multiplier"],
-                                alpha_period=hull_settings["hull_alpha_period"],
-                                require_mtf_alignment=False,
-                            )
-                            signal = raw_signal
-                            if raw_signal["direction"]:
-                                if hull_settings["hull_5m_require_mtf_alignment"]:
-                                    try:
-                                        raw15 = candles(symbol, "15m")
-                                        raw15 = raw15[
-                                            raw15.close_time.astype("int64") <= close_time
-                                        ].reset_index(drop=True)
-                                        frame15 = features(raw15)
-                                        mtf = higher_timeframe_context(symbol, close_time)
-                                        timeframe_trends = {
-                                            "15m": _hull_alpha_15m_trend(frame15),
-                                            "1h": str((mtf or {}).get("1h", {}).get("trend") or "UNKNOWN").upper(),
-                                            "4h": str((mtf or {}).get("4h", {}).get("trend") or "UNKNOWN").upper(),
-                                        }
-                                    except Exception as context_error:
-                                        signal["passed"] = False
-                                        signal["reason"] = f"Higher-timeframe confirmation unavailable: {context_error}"
-                                        logging.warning(
-                                            "%s Hull+AlphaTrend MTF confirmation unavailable: %s",
-                                            symbol, context_error,
-                                        )
-                                    else:
-                                        signal = hull_alpha_strategy.evaluate_closed_signal(
-                                            raw5[raw5.close_time.astype("int64") <= close_time],
-                                            timeframe_trends,
-                                            hma_length=hull_settings["hull_hma_length"],
-                                            hma_multiplier=hull_settings["hull_hma_multiplier"],
-                                            alpha_multiplier=hull_settings["hull_alpha_multiplier"],
-                                            alpha_period=hull_settings["hull_alpha_period"],
-                                            require_mtf_alignment=True,
-                                        )
-                                age_seconds = max(0.0, time.time() - close_time / 1000.0)
-                                if age_seconds > hull_settings["hull_5m_max_entry_delay_seconds"]:
-                                    signal["passed"] = False
-                                    signal["reason"] = (
-                                        f"Closed 5m signal is stale ({age_seconds:.0f}s old; "
-                                        f"limit {hull_settings['hull_5m_max_entry_delay_seconds']}s)."
-                                    )
-                        signal_close = float(candle.close)
-                        if last5 is None:
-                            atr = max(
-                                float(candle.high) - float(candle.low),
-                                signal_close * 1e-8,
-                            )
-                            features5 = {
-                                "atr": atr,
-                                "rsi": 50.0,
-                                "adx": 0.0,
-                                "volume_ratio": 1.0,
-                                "ema20_distance_pct": 0.0,
-                                "entry_price": signal_close,
-                            }
-                        else:
-                            atr = float(last5.atr)
-                            features5 = {
-                                "atr": atr,
-                                "rsi": float(last5.rsi),
-                                "adx": float(last5.adx),
-                                "volume_ratio": float(last5.volume) / max(float(last5.vol_sma20), 1e-12),
-                                "ema20_distance_pct": abs(signal_close - float(last5.ema20)) / signal_close * 100.0,
-                                "entry_price": signal_close,
-                            }
-                        if signal.get("direction") and signal.get("passed"):
-                            try:
-                                execution_price = live_price(symbol)
-                                entry_gap_atr = abs(execution_price - signal_close) / atr
-                                if entry_gap_atr > hull_settings["hull_5m_max_entry_gap_atr"]:
-                                    signal["passed"] = False
-                                    signal["reason"] = (
-                                        f"Live price moved {entry_gap_atr:.2f} ATR from the confirmed 5m close; "
-                                        f"limit {hull_settings['hull_5m_max_entry_gap_atr']:.2f} ATR."
-                                    )
-                                else:
-                                    features5["entry_price"] = execution_price
-                            except Exception as price_error:
-                                signal["passed"] = False
-                                signal["reason"] = f"Live entry price unavailable: {price_error}"
-                        candle_ts = datetime.fromtimestamp(
-                            close_time / 1000.0, tz=timezone.utc
-                        ).isoformat()
-                        result = process_hull_main_candle(
-                            strategy_forward.HULL_ALPHA_5M_KEY, symbol, candle_ts,
-                            ohlc={
-                                "open": float(candle.open), "high": float(candle.high),
-                                "low": float(candle.low), "close": signal_close,
-                            },
-                            features=features5, signal=signal,
-                        )
-                        if result.get("signal"):
-                            logging.info(
-                                "%s Hull+AlphaTrend 5m main PAPER | direction=%s status=%s | %s",
-                                symbol, signal["direction"], result.get("status"), signal["reason"],
-                            )
-                except Exception as symbol_error:
-                    logging.warning("%s Hull+AlphaTrend 5m PAPER scan failed: %s", symbol, symbol_error)
+            scanned = _hull_scan_parallel(eligible, "5m", cfg, scan_state["latest"])
         except Exception as scan_error:
             logging.exception("Hull+AlphaTrend 5m main PAPER monitor failed: %s", scan_error)
-        _hull_5m_first_sweep_complete.set()
         elapsed = time.monotonic() - started
         cadence = _hull_scan_cadence_seconds(poll_seconds, 5 * 60)
         logging.info(
@@ -1434,17 +1534,11 @@ def _hull_alpha_paper_monitor():
 def _hull_alpha_15m_paper_monitor():
     """Route confirmed closed 15m HULL signals into the shared main PAPER account."""
     key = strategy_forward.HULL_ALPHA_15M_KEY
-    first_scan = True
+    # Stagger the 15m scan by two minutes without waiting for the entire 5m universe.
+    time.sleep(_hull_monitor_sleep_seconds(
+        time.monotonic(), 0, 15 * 60, phase_offset_seconds=2 * 60,
+    ))
     while True:
-        if first_scan:
-            if not _hull_5m_first_sweep_complete.wait(timeout=180):
-                logging.warning(
-                    "HULL 5m initial universe sweep is still running; starting the staggered 15m scan."
-                )
-            time.sleep(_hull_monitor_sleep_seconds(
-                time.monotonic(), 0, 15 * 60, phase_offset_seconds=2 * 60,
-            ))
-            first_scan = False
         started = time.monotonic()
         poll_seconds = 60
         scanned = 0
@@ -1457,108 +1551,7 @@ def _hull_alpha_15m_paper_monitor():
             eligible = _hull_scan_symbols(
                 candidates, cfg["hull_15m_symbol_limit"], scan_state["open_symbols"],
             ) if enabled else []
-            candle_frames = _hull_fetch_candles_parallel(eligible, "15m")
-            for symbol in eligible:
-                scanned += 1
-                try:
-                    raw15 = candle_frames.get(symbol)
-                    if isinstance(raw15, Exception):
-                        raise raw15
-                    if raw15 is None:
-                        raise RuntimeError("15m Bybit candles were not prefetched.")
-                    signal_rows = hull_alpha_strategy.indicator_signals(
-                        raw15,
-                        hma_length=cfg["hull_hma_length"],
-                        hma_multiplier=cfg["hull_hma_multiplier"],
-                        alpha_multiplier=cfg["hull_alpha_multiplier"],
-                        alpha_period=cfg["hull_alpha_period"],
-                    )
-                    close_times = raw15["close_time"].astype("int64")
-                    latest_close_time = int(close_times.iloc[-1])
-                    stored_ts = scan_state["latest"].get(symbol)
-                    if stored_ts:
-                        stored_close_time = int(datetime.fromisoformat(stored_ts).timestamp() * 1000)
-                        new_bars = raw15[close_times > stored_close_time]
-                    else:
-                        new_bars = raw15.tail(1)
-                    for candle_index in new_bars.index:
-                        candle = raw15.loc[candle_index]
-                        close_time = int(candle["close_time"])
-                        indicator = signal_rows.loc[candle_index]
-                        atr_value = float(indicator["atr"]) if pd.notna(indicator["atr"]) else 0.0
-                        direction = (
-                            "LONG" if bool(indicator["confirmed_buy"])
-                            else "SHORT" if bool(indicator["confirmed_sell"])
-                            else None
-                        )
-                        hull_direction = (
-                            "LONG" if bool(indicator["hull_up"])
-                            else "SHORT" if bool(indicator["hull_down"])
-                            else None
-                        )
-                        passed = direction is not None and hull_direction == direction
-                        reason = (
-                            "AlphaTrend label and Hull direction aligned; no MTF gate."
-                            if passed else
-                            f"AlphaTrend {direction}; Hull direction {hull_direction or 'FLAT'} conflicts."
-                            if direction else
-                            "No confirmed AlphaTrend label on this closed 15m candle."
-                        )
-                        latest = close_time == latest_close_time
-                        age_seconds = max(0.0, time.time() - close_time / 1000.0)
-                        if not np.isfinite(atr_value) or atr_value <= 0:
-                            passed = False
-                            direction = None
-                            atr_value = max(
-                                float(candle["high"]) - float(candle["low"]),
-                                float(candle["close"]) * 1e-8,
-                            )
-                            reason = "15m AlphaTrend ATR warm-up is incomplete."
-                        elif passed and not latest:
-                            passed = False
-                            reason = "Historical 15m signal not entered; only the newest closed candle is eligible."
-                        elif passed and age_seconds > cfg["hull_15m_max_entry_delay_seconds"]:
-                            passed = False
-                            reason = (
-                                f"Closed 15m signal is stale ({age_seconds:.0f}s old; "
-                                f"limit {cfg['hull_15m_max_entry_delay_seconds']}s)."
-                            )
-
-                        entry_price = float(candle["close"])
-                        if passed:
-                            try:
-                                entry_price = live_price(symbol)
-                            except Exception as price_error:
-                                passed = False
-                                reason = f"Live PAPER entry price unavailable: {price_error}"
-                        result = process_hull_main_candle(
-                            key, symbol, datetime.fromtimestamp(
-                                close_time / 1000.0, tz=timezone.utc
-                            ).isoformat(),
-                            ohlc={
-                                "open": float(candle["open"]),
-                                "high": float(candle["high"]),
-                                "low": float(candle["low"]),
-                                "close": float(candle["close"]),
-                            },
-                            features={
-                                "atr": atr_value,
-                                "entry_price": entry_price,
-                            },
-                            signal={
-                                "direction": direction,
-                                "passed": passed,
-                                "reason": reason,
-                                "hull_direction": hull_direction,
-                            },
-                        )
-                        if result.get("signal"):
-                            logging.info(
-                                "%s Hull+AlphaTrend 15m main PAPER | direction=%s status=%s | %s",
-                                symbol, direction, result.get("status"), reason,
-                            )
-                except Exception as symbol_error:
-                    logging.warning("%s Hull+AlphaTrend 15m PAPER scan failed: %s", symbol, symbol_error)
+            scanned = _hull_scan_parallel(eligible, "15m", cfg, scan_state["latest"])
         except Exception as scan_error:
             logging.exception("Hull+AlphaTrend 15m PAPER monitor failed: %s", scan_error)
         elapsed = time.monotonic() - started
@@ -3597,6 +3590,16 @@ def process_hull_main_candle(strategy_key, symbol, candle_ts, ohlc, features, si
             if inserted.rowcount != 1:
                 con.rollback()
                 return {"duplicate": True, "signal": bool(direction)}
+            live = signal.get("live_indicators")
+            if live:
+                con.execute(
+                    """INSERT OR REPLACE INTO hull_live_indicators
+                    (strategy_key,symbol,timeframe,candle_ts,hull_direction,hull,alpha_trend,
+                     label,label_ts,confirmed,confirmed_ts)
+                    VALUES(:strategy_key,:symbol,:timeframe,:candle_ts,:hull_direction,:hull,
+                           :alpha_trend,:label,:label_ts,:confirmed,:confirmed_ts)""",
+                    dict(live, strategy_key=strategy_key, symbol=symbol, timeframe=timeframe, candle_ts=ts),
+                )
             con.execute(
                 """INSERT OR REPLACE INTO hull_market_candles
                 (strategy_key,symbol,candle_ts,open,high,low,close,atr)

@@ -15,6 +15,11 @@ V5.10.7.8 — HULL + AlphaTrend in the shared main PAPER portfolio
 - Stores HULL signals and candles in the main PAPER database. HULL positions
   are identified in the normal active/closed trade tables and use the main
   trade chart for entry, SL, TP, and liquidation levels.
+- Live Analizė shows HULL direction and the latest AlphaTrend chart label
+  for 5m and 15m independently. Each scanner saves its latest closed bar
+  in hull_live_indicators. A label awaits confirmation on the next closed
+  bar. The symbol detail shows the last confirmation and its PAPER outcome
+  when logged. A label by itself never opens a trade.
 - Removes the separate HULL Forward position dashboard/API surface. HULL
   controls remain editable from the Markets settings page.
 - HULL 5m / 15m can scan every verified Bybit USDT perpetual market (`0`

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from datetime import datetime, timezone
 
 import numpy as np
 import pandas as pd
@@ -131,6 +132,35 @@ def indicator_signals(
     )
 
 
+def live_indicators(candles: pd.DataFrame, signals: pd.DataFrame) -> dict:
+    """Keep the chart label separate from the strategy's next-bar confirmation."""
+    last = signals.iloc[-1]
+    closes = candles["close_time"].to_numpy()
+
+    def close_ts(i):
+        return datetime.fromtimestamp(int(closes[i]) / 1000, tz=timezone.utc).isoformat()
+
+    def last_event(buy, sell):
+        indices = np.flatnonzero(signals[buy].to_numpy() | signals[sell].to_numpy())
+        if not len(indices):
+            return None, None
+        i = indices[-1]
+        return ("BUY" if signals[buy].iat[i] else "SELL"), close_ts(i)
+
+    label, label_ts = last_event("alpha_buy_label", "alpha_sell_label")
+    confirmed, confirmed_ts = last_event("confirmed_buy", "confirmed_sell")
+    hull_direction = None
+    if pd.notna(last["hull"]) and pd.notna(last["hull_lag"]):
+        hull_direction = "UP" if last["hull_up"] else "DOWN" if last["hull_down"] else "FLAT"
+    return {
+        "hull_direction": hull_direction,
+        "hull": float(last["hull"]) if pd.notna(last["hull"]) else None,
+        "alpha_trend": float(last["alpha_trend"]) if pd.notna(last["alpha_trend"]) else None,
+        "label": label, "label_ts": label_ts,
+        "confirmed": confirmed, "confirmed_ts": confirmed_ts,
+    }
+
+
 def evaluate_closed_signal(
     candles: pd.DataFrame,
     timeframe_trends: dict[str, str],
@@ -149,6 +179,11 @@ def evaluate_closed_signal(
         alpha_multiplier=alpha_multiplier,
         alpha_period=alpha_period,
     )
+    return evaluate_indicator_rows(signals, timeframe_trends, require_mtf_alignment=require_mtf_alignment)
+
+
+def evaluate_indicator_rows(signals, timeframe_trends, *, require_mtf_alignment=True):
+    """Reuse the same closed-bar calculation for the scan, MTF check and dashboard."""
     last = signals.iloc[-1]
     buy = bool(last["confirmed_buy"])
     sell = bool(last["confirmed_sell"])
