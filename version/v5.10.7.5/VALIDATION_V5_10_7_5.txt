@@ -1,0 +1,54 @@
+V5.10.7.5 — PAKEITIMO ĮRAŠAS
+============================
+
+Pakeitimo apimtis
+-----------------
+- Naujiems SHORT įėjimams privalomas bent vienas `LENS_PULLBACK_ENTRY` arba
+  `LENS_BREAKOUT_CONFIRMATION` patvirtinimas ir `LENS_EXHAUSTION_GUARD`, net jei
+  bendras LENS minimumas jau pasiektas. LONG LENS taisyklės nekeičiamos.
+- Pridėtas SHORT išsekimo blokas: naujas SHORT blokuojamas, jei ir 1 h, ir 4 h
+  RSI mažesni už 30. Slenkstį galima keisti `ENTRY_HTF_RSI_EXHAUSTION_LOW`
+  aplinkos kintamuoju.
+- Naujiems įėjimams PAPER fill naudoja gyvą Bybit Last kainą. Įėjimas blokuojamas,
+  kai Last daugiau nei 0,5 ATR nutolęs nuo užsidariusios 15m signalo close arba
+  gyvos kainos nepavyksta gauti. Atstumas išsaugomas įėjimo audite.
+- Atnaujintas integruoto `--self-test` įėjimo pavyzdys, kad jo galiojantis 2/5
+  atvejis turėtų ir pullback patvirtinimą.
+- DB schema ir atvirų pozicijų valdymo kodas nekeisti.
+
+Peržiūros faktas
+----------------
+ACEUSDT įėjimo kontekstas, išsaugotas DB, turėjo 3/5 SHORT LENS, abu įėjimo
+vietos LENS buvo atmesti, 1 h RSI 27,57 ir 4 h RSI 26,99. Pagal V5.10.7.5
+taisykles tas naujas įėjimas būtų atmestas dėl abiejų sąlygų.
+
+Istorinis palyginimas
+---------------------
+- DB yra 21 uždarytas V5.10.7.4 sandoris.
+- SHORT-only taisyklė retrospektyviai atmestų 4/14 SHORT sandorių; atmestų
+  sandorių P/L −2,6165 USDT. Likusių 10 SHORT sandorių P/L −4,3506 USDT.
+- Visi 7 LONG sandoriai lieka nepakeisti; jų P/L +1,5582 USDT.
+- Ši maža tos pačios dienos imtis nėra nepriklausomas strategijos patvirtinimas.
+
+Atviros pozicijos
+-----------------
+- DB skaitė 12 atvirų SHORT pozicijų; nauji SHORT filtrai retrospektyviai
+  blokuotų 5 pradinius setup’us: DOGEUSDT, HBARUSDT, VETUSDT, ACEUSDT ir ONTUSDT.
+- ONTUSDT turėjo 1,97 ATR EMA20 nuokrypį, BREAKOUT praėjo, bet
+  `LENS_EXHAUSTION_GUARD` nepraėjo. Toks setup dabar būtų blokuojamas.
+- Paskutinis DB mark snapshot prieš užrašą buvo 2026-12-28 23:20 UTC
+  (2026-12-29 01:20 Vilnius); atvirų pozicijų nerealizuota P/L po įėjimo
+  mokesčių buvo apie −6,15 USDT, neskaičiuojant galimo uždarymo mokesčio ar
+  finansavimo.
+- Tikslaus Bybit Last quote įėjimo milisekundę DB neišsaugojo. Live-fill guard
+  ateičiai tikrina quote šviežumą prieš PAPER atidarymą.
+
+Patikros būsena
+---------------
+- Pakeitimai peržiūrėti šaltinyje.
+- Python šaltinio sintaksė ir diegimo / rollback shell sintaksė praeina.
+- Automatinių testų, `--self-test` ir DB integrity_check nepaleidau.
+- V5.10.7.5 įdiegta; `current` rodo V5.10.7.5, servisas buvo aktyvus ir po
+  diegimo atnaujino skenavimo būseną bei DB rizikos snapshot’ą.
+- Nauja strategijos taisyklė neturi išmatuoto pelningumo rezultato. Vertinti
+  pagal naują Forward PAPER imtį.

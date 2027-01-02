@@ -1,0 +1,8 @@
+﻿scenario,target_rule,trades,tp_activated,initial_sl_exits,trailing_be_exits,marked_open_at_horizon,closed_trades,closed_win_rate_pct,closed_wins,closed_losses,net_pnl_including_mtm_usdt,gross_profit_usdt,gross_loss_usdt,profit_factor_including_mtm,ambiguous_1m_bars
+2R,2R,20,9,8,7,5,15,46.7,7,8,37.0908,59.0471,21.9563,2.689,0
+2.5R,2.5R,20,7,8,4,8,12,33.3,4,8,37.7175,59.6738,21.9563,2.718,0
+3R,3R,20,4,8,4,8,12,33.3,4,8,37.7175,59.6738,21.9563,2.718,0
+4R,4R,20,1,8,1,11,9,11.1,1,8,35.8026,57.7589,21.9563,2.631,0
+ROI 30%,30% net ROI nuo maržos; 10.70R šiam sandoriui,20,4,8,4,8,12,33.3,4,8,35.7658,57.7221,21.9563,2.629,0
+ROI 40%,40% net ROI nuo maržos; 14.21R šiam sandoriui,20,4,8,4,8,12,33.3,4,8,35.7658,57.7221,21.9563,2.629,0
+ROI 50%,50% net ROI nuo maržos; 17.73R šiam sandoriui,20,4,8,4,8,12,33.3,4,8,35.7658,57.7221,21.9563,2.629,0

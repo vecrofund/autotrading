@@ -1,0 +1,44 @@
+V5.10.7.1 – DIEGIMO PROCEDŪRA
+==============================
+
+1. Atsisiųsk:
+   PAPER_ENTRY_INTELLIGENCE_V5071_REVIEWED.zip
+   į: ~/Downloads
+
+2. Viena terminalo eilutė (SHA256 checksum nenaudojamas):
+
+D="$HOME/Downloads"; ZIP=""; ENTRY=""; while IFS= read -r -d '' f; do e="$(unzip -Z1 "$f" 2>/dev/null | awk '/(^|\/)install_v51071_reviewed\.sh$/ {print; exit}')"; if [ -n "$e" ]; then ZIP="$f"; ENTRY="$e"; break; fi; done < <(find "$D" -maxdepth 2 -type f -iname 'PAPER_ENTRY_INTELLIGENCE_V5071_REVIEWED*.zip*' -print0 2>/dev/null); SCRIPT="$D/install_v51071_reviewed.sh"; RC=1; if [ -n "$ZIP" ] && unzip -tq "$ZIP" >/dev/null 2>&1 && unzip -p "$ZIP" "$ENTRY" > "$SCRIPT" && bash -n "$SCRIPT"; then if ENTRY_V51071_ZIP="$ZIP" bash "$SCRIPT"; then RC=0; else RC=$?; fi; else echo "KLAIDA: ZIP nerastas arba nepavyko patikrinti archyvo/diegimo skripto"; fi; printf '\nDiegimo komanda baigėsi (kodas %s). Terminalas lieka atidarytas.\n' "$RC"
+
+3. Įdiegimas palaiko aktyvią bazę:
+   - v5.10.6-mtf2-exit3-entry21
+   - v5.10.7
+
+4. Tikslinis katalogas:
+   ~/autotrading/version/v5.10.7.1
+
+5. Tikrinama:
+   - Python compile
+   - ai_paper_trader.py --self-test
+   - 40 regresijos testų
+   - kopijuotos PAPER DB PRAGMA integrity_check
+   - po restart'o tikras ai_paper_trader.py /proc PID CWD ir command path
+
+6. Po sėkmingo diegimo patikrinimui:
+
+BASE="$HOME/autotrading"; NEW="$BASE/version/v5.10.7.1"; CUR="$(readlink -f "$BASE/current" 2>/dev/null || true)"; echo "CURRENT=$CUR"; grep -Fxq '5.10.7.1' "$CUR/VERSION" 2>/dev/null && echo 'VERSION=PASS' || echo 'VERSION=FAIL'; echo "SERVICE=$(systemctl --user is-active autotrading.service 2>/dev/null || true)"; for p in $(pgrep -f '[a]i_paper_trader.py' || true); do CWD="$(readlink -f "/proc/$p/cwd" 2>/dev/null || true)"; CMD="$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null || true)"; if [ "$CWD" = "$NEW" ] && [[ "$CMD" == *"$NEW/ai_paper_trader.py"* ]]; then echo "BOT_V5.10.7.1=PASS PID=$p CWD=$CWD"; fi; done; "$NEW/.venv/bin/python" - "$NEW/paper_trading.sqlite3" <<'PY'
+import sqlite3,sys
+c=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True)
+print("DB_INTEGRITY="+str(c.execute("PRAGMA integrity_check").fetchone()[0]))
+c.close()
+PY
+
+7. Rankinis rollback:
+
+bash "$HOME/autotrading/version/v5.10.7.1/rollback_v51071_reviewed.sh"
+
+Pastaba:
+- Nėra gyvų biržos pavedimų; bot'as išlieka PAPER.
+- Bybit Market Update ir esamų senų pozicijų valdymas išlieka aktyvus.
+- Nauji įėjimai: tik patikrintos kripto USDT LinearPerpetual poros.
+- WAIT/BLOCK: pozicija neatidaroma.
+- Diegimas sustabdo ir vėl paleidžia systemd service tik tuo atveju, jei jis buvo aktyvus prieš diegimą.

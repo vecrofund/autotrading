@@ -1,0 +1,31 @@
+{
+  "initial_equity": 250.0,
+  "margin_pct": 3.0,
+  "leverage": 10.0,
+  "stop_atr": 1.8,
+  "post_tp_trail_atr": 1.5,
+  "max_stop_price_pct": 6.0,
+  "max_open_positions": 3,
+  "max_total_margin_pct": 9.0,
+  "max_hold_hours": 48.0,
+  "fee_rate": 0.00055,
+  "slippage": 0.0002,
+  "cooldown_minutes": 30,
+  "long_h_ema20_distance_pct": 2.5,
+  "enabled": {
+    "SHORT_CONTINUATION_30_12": true,
+    "LONG_MIXED_BREAKOUT_RETEST": true,
+    "LONG_FILTER_C_ADX_30": true,
+    "SHORT_CONTINUATION_35_12": true,
+    "LONG_FILTER_H_ALL_THREE": true,
+    "SHORT_OVERSOLD_BREAKDOWN": true,
+    "SHORT_MIXED_CONTINUATION": true,
+    "LONG_FILTER_E_VOLUME_ADX": true,
+    "LONG_FILTER_B_VOLUME_12": true,
+    "SHORT_CONTINUATION_BASE": true,
+    "CURRENT_GATE_NO_CHASE": true,
+    "LONG_CONFIRMATION": true,
+    "LONG_MIXED_BREAKOUT_SIMPLE": true,
+    "SHORT_OVERSOLD_BREAKDOWN_EXTENDED": true
+  }
+}

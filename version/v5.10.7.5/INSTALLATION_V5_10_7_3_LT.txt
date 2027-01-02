@@ -1,0 +1,44 @@
+V5.10.7.3 — DIEGIMO KOMANDA IR PATIKRA
+=======================================
+
+1. Atsisiųsk PAPER_ENTRY_INTELLIGENCE_V5073.zip į ~/Downloads.
+
+2. Terminale paleisk VIENĄ eilutę (SHA256 checksum nenaudojamas; tik ZIP CRC):
+
+D="$HOME/Downloads"; ZIP=""; ENTRY=""; while IFS= read -r -d '' f; do e="$(unzip -Z1 "$f" 2>/dev/null | awk '/(^|\/)install_v51073\.sh$/ {print; exit}')"; if [ -n "$e" ]; then ZIP="$f"; ENTRY="$e"; break; fi; done < <(find "$D" -maxdepth 2 -type f -iname 'PAPER_ENTRY_INTELLIGENCE_V5073*.zip*' -print0 2>/dev/null); SCRIPT="$D/install_v51073.sh"; RC=1; if [ -n "$ZIP" ] && unzip -tq "$ZIP" >/dev/null 2>&1 && unzip -p "$ZIP" "$ENTRY" > "$SCRIPT" && bash -n "$SCRIPT"; then if ENTRY_V51073_ZIP="$ZIP" bash "$SCRIPT"; then RC=0; else RC=$?; fi; else echo "KLAIDA: V5.10.7.3 ZIP nerastas arba patikra nepraėjo"; fi; printf '\nDiegimo rezultatas: %s. Terminalas lieka atidarytas.\n' "$RC"
+
+3. Tikėtina aktyvi versija prieš diegimą:
+   ~/autotrading/version/v5.10.7.2
+
+4. Naujas katalogas:
+   ~/autotrading/version/v5.10.7.3
+
+5. Diegiklis išsaugo:
+   - paper_trading.sqlite3 ir visus backup'us;
+   - .venv, .env, dashboard nustatymus;
+   - open positions, MTF candles/snapshots, trades, decisions;
+   - kitus naudotojo failus / logus.
+
+6. Diegiklis vykdo:
+   - py_compile 16 Python failams;
+   - ai_paper_trader.py --self-test;
+   - 10 Bybit filtro testų;
+   - 6 V5.10.7 regresinius testus;
+   - 41 V5.10.7.1 reviewed testą;
+   - 10 Dashboard / build-info / rinkų filtro testų;
+   - naujos DB PRAGMA integrity_check;
+   - po restart'o bot/dashboard procesų CWD ir /api/build-info patikrą.
+
+7. Sėkmingo diegimo pabaigoje tikėkis:
+   CURRENT=.../version/v5.10.7.3
+   VERSION=5.10.7.3
+   SERVICE=active
+   BUILD_INFO=... V5.10.7.3
+
+8. Rankinis rollback:
+   bash "$HOME/autotrading/version/v5.10.7.3/rollback_v51073.sh"
+
+Jei servisas prieš diegimą neaktyvus, diegiklis jo savavališkai nepaleidžia.
+Jei diegimo patikros nepraeina, senas current grąžinamas tik tada, kai service
+sustabdymas yra patvirtintas. Jei sustabdymo patvirtinti nepavyksta, diegiklis
+neliečia symlink ir nešalina katalogo, kuriame procesas gali veikti.

@@ -1,0 +1,258 @@
+{
+  "generated_at": "2026-12-29T08:25:00.136895+00:00",
+  "active_version": "5.10.7.6",
+  "active_directory": "/home/aurimas/autotrading/version/v5.10.7.6",
+  "paper_db": {
+    "path": "/home/aurimas/autotrading/version/v5.10.7.3/paper_trading.sqlite3",
+    "configured": true
+  },
+  "service_state": "active",
+  "checks": [
+    {
+      "level": "WARN",
+      "message": "Aktyvus kodas V5.10.7.6, o PAPER DB yra v5.10.7.3 aplanke. Patikrinti, ar bendrinama istorija numatyta."
+    },
+    {
+      "level": "WARN",
+      "message": "Aktyvios versijos MTF įrašų su ne-OK būsena per 24 h: 10."
+    }
+  ],
+  "paper": {
+    "path": "/home/aurimas/autotrading/version/v5.10.7.3/paper_trading.sqlite3",
+    "exists": true,
+    "size_bytes": 352309248,
+    "active_version_closed_trades": 5,
+    "active_version_realized_pnl_usdt": 1.482358,
+    "active_version_win_rate_pct": 80.0,
+    "active_version_profit_factor": 2.0308,
+    "open_positions": 0,
+    "open_position_details": [],
+    "active_version_mtf_24h": {
+      "snapshots": 369,
+      "non_ok": 10,
+      "future_source_rows": 0,
+      "over_expected_lag_frames": 0,
+      "latest_recorded_at": "2026-12-29T08:20:49.877607+00:00",
+      "latest_age_seconds": 250.3,
+      "by_timeframe": {
+        "1d": {
+          "snapshots": 123,
+          "non_ok": 10,
+          "max_source_lag_minutes": 1425.0,
+          "expected_max_lag_minutes": 1455,
+          "over_expected_lag": false,
+          "future_source_rows": 0,
+          "latest_recorded_at": "2026-12-29T08:20:49.877607+00:00"
+        },
+        "1h": {
+          "snapshots": 123,
+          "non_ok": 0,
+          "max_source_lag_minutes": 45.0,
+          "expected_max_lag_minutes": 75,
+          "over_expected_lag": false,
+          "future_source_rows": 0,
+          "latest_recorded_at": "2026-12-29T08:20:49.877607+00:00"
+        },
+        "4h": {
+          "snapshots": 123,
+          "non_ok": 0,
+          "max_source_lag_minutes": 225.0,
+          "expected_max_lag_minutes": 255,
+          "over_expected_lag": false,
+          "future_source_rows": 0,
+          "latest_recorded_at": "2026-12-29T08:20:49.877607+00:00"
+        }
+      }
+    }
+  },
+  "forward_paper": {
+    "path": "/home/aurimas/autotrading/strategies/forward_paper.sqlite3",
+    "exists": true,
+    "strategies": [
+      {
+        "key": "LONG_FILTER_E_VOLUME_ADX",
+        "closed_trades": 59,
+        "realized_pnl_usdt": 26.2345,
+        "win_rate_pct": 37.29,
+        "profit_factor": 1.5397,
+        "last_exit": "2026-12-29T07:59:59.999000+00:00"
+      },
+      {
+        "key": "LONG_FILTER_H_ALL_THREE",
+        "closed_trades": 57,
+        "realized_pnl_usdt": 25.3519,
+        "win_rate_pct": 36.84,
+        "profit_factor": 1.6049,
+        "last_exit": "2026-12-29T07:59:59.999000+00:00"
+      },
+      {
+        "key": "LONG_CONFIRMATION",
+        "closed_trades": 48,
+        "realized_pnl_usdt": 20.7404,
+        "win_rate_pct": 41.67,
+        "profit_factor": 1.5576,
+        "last_exit": "2026-12-29T07:59:59.999000+00:00"
+      },
+      {
+        "key": "LONG_NO_CHASE_VOLUME_12",
+        "closed_trades": 48,
+        "realized_pnl_usdt": 20.0764,
+        "win_rate_pct": 31.25,
+        "profit_factor": 1.3818,
+        "last_exit": "2026-12-29T07:59:59.999000+00:00"
+      },
+      {
+        "key": "LONG_FILTER_B_VOLUME_12",
+        "closed_trades": 59,
+        "realized_pnl_usdt": 16.4184,
+        "win_rate_pct": 32.2,
+        "profit_factor": 1.2888,
+        "last_exit": "2026-12-29T07:59:59.999000+00:00"
+      },
+      {
+        "key": "LONG_FILTER_C_ADX_30",
+        "closed_trades": 57,
+        "realized_pnl_usdt": 16.2803,
+        "win_rate_pct": 29.82,
+        "profit_factor": 1.2949,
+        "last_exit": "2026-12-29T07:59:59.999000+00:00"
+      },
+      {
+        "key": "LENS_PULLBACK_ENTRY",
+        "closed_trades": 85,
+        "realized_pnl_usdt": 8.7198,
+        "win_rate_pct": 38.82,
+        "profit_factor": 1.1459,
+        "last_exit": "2026-12-29T06:29:59.999000+00:00"
+      },
+      {
+        "key": "SHORT_CONTINUATION_30_12",
+        "closed_trades": 38,
+        "realized_pnl_usdt": 5.387,
+        "win_rate_pct": 28.95,
+        "profit_factor": 1.2049,
+        "last_exit": "2026-12-29T06:29:59.999000+00:00"
+      },
+      {
+        "key": "SHORT_OVERSOLD_BREAKDOWN_EXTENDED",
+        "closed_trades": 31,
+        "realized_pnl_usdt": 2.9211,
+        "win_rate_pct": 38.71,
+        "profit_factor": 1.1175,
+        "last_exit": "2026-12-29T06:29:59.999000+00:00"
+      },
+      {
+        "key": "LONG_MIXED_BREAKOUT_SIMPLE",
+        "closed_trades": 16,
+        "realized_pnl_usdt": 1.7097,
+        "win_rate_pct": 50.0,
+        "profit_factor": 1.2583,
+        "last_exit": "2026-12-27T18:44:59.999000+00:00"
+      },
+      {
+        "key": "SHORT_MIXED_CONTINUATION",
+        "closed_trades": 4,
+        "realized_pnl_usdt": -0.9584,
+        "win_rate_pct": 50.0,
+        "profit_factor": 0.5478,
+        "last_exit": "2026-12-28T23:59:59.999000+00:00"
+      },
+      {
+        "key": "SHORT_CONTINUATION_BASE",
+        "closed_trades": 37,
+        "realized_pnl_usdt": -3.515,
+        "win_rate_pct": 21.62,
+        "profit_factor": 0.8739,
+        "last_exit": "2026-12-26T13:59:59.999000+00:00"
+      },
+      {
+        "key": "SHORT_CONTINUATION_35_12",
+        "closed_trades": 44,
+        "realized_pnl_usdt": -3.9564,
+        "win_rate_pct": 29.55,
+        "profit_factor": 0.8719,
+        "last_exit": "2026-12-29T06:29:59.999000+00:00"
+      },
+      {
+        "key": "CURRENT_GATE_NO_CHASE",
+        "closed_trades": 76,
+        "realized_pnl_usdt": -4.0334,
+        "win_rate_pct": 31.58,
+        "profit_factor": 0.9381,
+        "last_exit": "2026-12-29T07:59:59.999000+00:00"
+      },
+      {
+        "key": "LENS_TREND_ALIGNMENT",
+        "closed_trades": 14,
+        "realized_pnl_usdt": -5.6422,
+        "win_rate_pct": 21.43,
+        "profit_factor": 0.4956,
+        "last_exit": "2026-12-24T18:44:59.999000+00:00"
+      },
+      {
+        "key": "LENS_BREAKOUT_CONFIRMATION",
+        "closed_trades": 69,
+        "realized_pnl_usdt": -6.6712,
+        "win_rate_pct": 39.13,
+        "profit_factor": 0.8922,
+        "last_exit": "2026-12-29T08:14:59.999000+00:00"
+      },
+      {
+        "key": "CURRENT_GATE_PARTIAL_30_70",
+        "closed_trades": 74,
+        "realized_pnl_usdt": -15.8248,
+        "win_rate_pct": 32.43,
+        "profit_factor": 0.7447,
+        "last_exit": "2026-12-29T07:59:59.999000+00:00"
+      },
+      {
+        "key": "CURRENT_GATE",
+        "closed_trades": 73,
+        "realized_pnl_usdt": -16.6952,
+        "win_rate_pct": 32.88,
+        "profit_factor": 0.7268,
+        "last_exit": "2026-12-29T07:59:59.999000+00:00"
+      },
+      {
+        "key": "LENS_EXHAUSTION_GUARD",
+        "closed_trades": 68,
+        "realized_pnl_usdt": -25.6892,
+        "win_rate_pct": 25.0,
+        "profit_factor": 0.4897,
+        "last_exit": "2026-12-29T06:14:59.999000+00:00"
+      },
+      {
+        "key": "LENS_MOMENTUM_VOLUME",
+        "closed_trades": 53,
+        "realized_pnl_usdt": -31.6955,
+        "win_rate_pct": 24.53,
+        "profit_factor": 0.3597,
+        "last_exit": "2026-12-29T07:59:59.999000+00:00"
+      }
+    ],
+    "open_positions": 38,
+    "closed_positions": 1010
+  },
+  "monitor": {
+    "path": "/home/aurimas/autotrading/monitoring_history.sqlite3",
+    "exists": true,
+    "age_seconds": 8.4,
+    "dashboard_pid": 2041,
+    "bot_pid": 2386,
+    "scan_at": "2026-12-29T08:24:43.238029+00:00",
+    "scan_symbols": 20,
+    "scan_universe": 424,
+    "scan_api_errors": null,
+    "monitor_error": null
+  },
+  "scanner": {
+    "path": "/home/aurimas/autotrading/version/v5.10.7.6/market_scan_status.json",
+    "updated_at": "2026-12-29T08:24:43.238029+00:00",
+    "age_seconds": 16.9,
+    "scanned_symbols": 20,
+    "total_symbols": 424,
+    "cycle_complete": false,
+    "scan_mode": "ALL"
+  },
+  "overall": "WARN"
+}

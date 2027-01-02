@@ -1,0 +1,87 @@
+{
+  "ALL": {
+    "trades": 2505,
+    "wins": 1184,
+    "losses": 1321,
+    "win_rate_pct": 47.265469061876246,
+    "net_pnl_usdt": -417.6634356498288,
+    "avg_net_pnl_usdt": -0.16673191043905342,
+    "profit_factor": 0.8455506219782906,
+    "ending_balance_if_independent_300_start": -117.66343564982878
+  },
+  "LONG": {
+    "trades": 64,
+    "wins": 28,
+    "losses": 36,
+    "win_rate_pct": 43.75,
+    "net_pnl_usdt": 24.4797777309749,
+    "avg_net_pnl_usdt": 0.3824965270464828,
+    "profit_factor": 1.2749578981556753,
+    "ending_balance_if_independent_300_start": 324.4797777309749
+  },
+  "SHORT": {
+    "trades": 2441,
+    "wins": 1156,
+    "losses": 1285,
+    "win_rate_pct": 47.35764031134781,
+    "net_pnl_usdt": -442.1432133808037,
+    "avg_net_pnl_usdt": -0.1811320005656713,
+    "profit_factor": 0.830931901024237,
+    "ending_balance_if_independent_300_start": -142.14321338080367
+  },
+  "TP": {
+    "trades": 55,
+    "wins": 55,
+    "losses": 0,
+    "win_rate_pct": 100.0,
+    "net_pnl_usdt": 388.57499999999993,
+    "avg_net_pnl_usdt": 7.064999999999999,
+    "profit_factor": null,
+    "ending_balance_if_independent_300_start": 688.5749999999999
+  },
+  "SL": {
+    "trades": 41,
+    "wins": 0,
+    "losses": 41,
+    "win_rate_pct": 0.0,
+    "net_pnl_usdt": -337.6350000000003,
+    "avg_net_pnl_usdt": -8.235000000000007,
+    "profit_factor": 0.0,
+    "ending_balance_if_independent_300_start": -37.635000000000275
+  },
+  "TIMEOUT": {
+    "trades": 2409,
+    "wins": 1129,
+    "losses": 1280,
+    "win_rate_pct": 46.86591946865919,
+    "net_pnl_usdt": -468.60343564982844,
+    "avg_net_pnl_usdt": -0.19452197411782002,
+    "profit_factor": 0.8019908156272312,
+    "ending_balance_if_independent_300_start": -168.60343564982844
+  },
+  "INCOMPLETE": {
+    "trades": 102,
+    "missing_candles_total": 515
+  },
+  "INVALID": {
+    "trades": 0
+  },
+  "assumptions": {
+    "starting_balance_usdt": 300.0,
+    "margin_usdt": 9.0,
+    "notional_usdt": 90.0,
+    "leverage": 10,
+    "tp_roi_margin_pct": 80,
+    "sl_roi_margin_pct": -90,
+    "tp_price_move_pct": 8,
+    "sl_price_move_pct": -9,
+    "horizon_hours": 12,
+    "required_complete_candles": 48,
+    "round_trip_cost_pct_notional": 0.15,
+    "cost_per_trade_usdt": 0.135,
+    "same_candle_both_hit": "SL first",
+    "overlapping_positions_capital_constrained": false,
+    "signals_missing_candle_data": 0,
+    "incomplete_signals": 102
+  }
+}

@@ -1,0 +1,94 @@
+ENTRY QUALITY FORENSICS
+Database: /home/aurimas/autotrading/version/v5.10.7.3/paper_trading.sqlite3
+SQLite integrity: ok
+Closed trades: 330 | scored: 330 | wins: 153 | losses: 177
+Win rate: 46.364% | net P/L: -18.057136 | PF: 0.922922
+Snapshots matched: 325 | unmatched: 5
+Agent-review trades matched: 234 | unmatched: 96
+
+BY BUILD:
+{'group': '5.10.6', 'trades': 68, 'scored': 68, 'wins': 26, 'win_rate_pct': 38.24, 'net_pnl': -13.189898, 'avg_pnl': -0.193969}
+{'group': '5.10.6-mtf2-exit3', 'trades': 64, 'scored': 64, 'wins': 36, 'win_rate_pct': 56.25, 'net_pnl': -14.837778, 'avg_pnl': -0.23184}
+{'group': '5.10.7.4', 'trades': 30, 'scored': 30, 'wins': 11, 'win_rate_pct': 36.67, 'net_pnl': -16.077702, 'avg_pnl': -0.535923}
+{'group': '5.10.7.6', 'trades': 26, 'scored': 26, 'wins': 13, 'win_rate_pct': 50.0, 'net_pnl': -4.141598, 'avg_pnl': -0.159292}
+{'group': '5.10.6-mtf2-exit3-entry21', 'trades': 22, 'scored': 22, 'wins': 14, 'win_rate_pct': 63.64, 'net_pnl': 0.642335, 'avg_pnl': 0.029197}
+{'group': '5.10.7.2', 'trades': 15, 'scored': 15, 'wins': 13, 'win_rate_pct': 86.67, 'net_pnl': 4.947207, 'avg_pnl': 0.329814}
+{'group': '5.10.2', 'trades': 6, 'scored': 6, 'wins': 6, 'win_rate_pct': 100.0, 'net_pnl': 7.465125, 'avg_pnl': 1.244187}
+{'group': '5.10.6-mtf1', 'trades': 3, 'scored': 3, 'wins': 2, 'win_rate_pct': 66.67, 'net_pnl': 2.845312, 'avg_pnl': 0.948437}
+{'group': '5.10.7.3', 'trades': 3, 'scored': 3, 'wins': 0, 'win_rate_pct': 0.0, 'net_pnl': -2.921582, 'avg_pnl': -0.973861}
+{'group': '5.10.7', 'trades': 2, 'scored': 2, 'wins': 1, 'win_rate_pct': 50.0, 'net_pnl': -0.44425, 'avg_pnl': -0.222125}
+{'group': '5.10.5', 'trades': 1, 'scored': 1, 'wins': 0, 'win_rate_pct': 0.0, 'net_pnl': -1.103315, 'avg_pnl': -1.103315}
+
+BY EXIT POLICY:
+{'group': 'BE_TRAIL_3STAGE_V1', 'trades': 162, 'scored': 162, 'wins': 88, 'win_rate_pct': 54.32, 'net_pnl': -32.833367, 'avg_pnl': -0.202675}
+{'group': 'LEGACY', 'trades': 7, 'scored': 7, 'wins': 6, 'win_rate_pct': 85.71, 'net_pnl': 7.528546, 'avg_pnl': 1.075507}
+
+BY REGIME:
+{'group': 'STRONG_TREND', 'trades': 191, 'scored': 191, 'wins': 100, 'win_rate_pct': 52.36, 'net_pnl': -21.522128, 'avg_pnl': -0.112681}
+{'group': 'WEAK_TREND', 'trades': 43, 'scored': 43, 'wins': 16, 'win_rate_pct': 37.21, 'net_pnl': -22.759141, 'avg_pnl': -0.529282}
+
+MOST COMMON LOSS ENTRY-GATE REASONS:
+1 | passed: ADX 29.8, volume 4.04x, RSI 61.4, alignment 3/3 | LENS B2USDT LONG: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 30.2, volume 1.94x, RSI 63.6, alignment 3/3 | LENS LAUSDT LONG: 3/5 PASS (TREND ALIGNMENT, MOMENTUM VOLUME, EXHAUSTION GUARD)
+1 | passed: ADX 23.9, volume 0.97x, RSI 60.0, alignment 3/3 | LENS GRVTUSDT LONG: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 29.6, volume 1.25x, RSI 58.5, alignment 3/3 | LENS ENSOUSDT LONG: 3/5 PASS (TREND ALIGNMENT, PULLBACK ENTRY, EXHAUSTION GUARD)
+1 | passed: ADX 31.2, volume 1.01x, RSI 61.2, alignment 3/3 | LENS HYUNDAIUSDT LONG: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 34.9, volume 1.22x, RSI 66.1, alignment 3/3 | LENS B2USDT LONG: 2/5 PASS (TREND ALIGNMENT, MOMENTUM VOLUME)
+1 | passed: ADX 37.1, volume 1.43x, RSI 37.7, alignment 3/3 | LENS ETHFIUSDT SHORT: 3/5 PASS (TREND ALIGNMENT, MOMENTUM VOLUME, EXHAUSTION GUARD)
+1 | passed: ADX 36.7, volume 1.03x, RSI 48.2, alignment 3/3 | LENS CPUSDT SHORT: 3/5 PASS (TREND ALIGNMENT, PULLBACK ENTRY, EXHAUSTION GUARD)
+1 | passed: ADX 23.2, volume 0.93x, RSI 41.9, alignment 3/3 | LENS ICPUSDT SHORT: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 25.4, volume 1.19x, RSI 57.1, alignment 3/3 | LENS WETUSDT LONG: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 26.7, volume 1.51x, RSI 41.5, alignment 3/3 | LENS XAGUSDT SHORT: 3/5 PASS (TREND ALIGNMENT, PULLBACK ENTRY, EXHAUSTION GUARD)
+1 | passed: ADX 36.3, volume 1.08x, RSI 43.4, alignment 3/3 | LENS PREDICTUSDT SHORT: 2/5 PASS (TREND ALIGNMENT, PULLBACK ENTRY)
+1 | passed: ADX 31.1, volume 1.93x, RSI 67.6, alignment 3/3 | LENS MEWUSDT LONG: 2/5 PASS (TREND ALIGNMENT, MOMENTUM VOLUME)
+1 | passed: ADX 24.2, volume 1.20x, RSI 59.7, alignment 3/3 | LENS GRVTUSDT LONG: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 42.2, volume 1.26x, RSI 55.5, alignment 3/3 | LENS GIGGLEUSDT LONG: 4/5 PASS (TREND ALIGNMENT, MOMENTUM VOLUME, PULLBACK ENTRY, EXHAUSTION GUARD)
+1 | passed: ADX 26.4, volume 4.79x, RSI 69.3, alignment 3/3 | LENS SAMSUNGUSDT LONG: 2/5 PASS (TREND ALIGNMENT, BREAKOUT CONFIRMATION)
+1 | passed: ADX 37.4, volume 1.01x, RSI 62.3, alignment 3/3 | LENS BNCUSDT LONG: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 32.5, volume 1.35x, RSI 60.3, alignment 3/3 | LENS OKTAUSDT LONG: 4/5 PASS (TREND ALIGNMENT, MOMENTUM VOLUME, BREAKOUT CONFIRMATION, EXHAUSTION GUARD)
+1 | passed: ADX 28.4, volume 2.42x, RSI 60.8, alignment 3/3 | LENS BATUSDT LONG: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 51.6, volume 1.43x, RSI 64.4, alignment 3/3 | LENS ZILUSDT LONG: 2/5 PASS (TREND ALIGNMENT, MOMENTUM VOLUME)
+1 | passed: ADX 44.7, volume 1.12x, RSI 57.3, alignment 3/3 | LENS NOTUSDT LONG: 3/5 PASS (TREND ALIGNMENT, PULLBACK ENTRY, EXHAUSTION GUARD)
+1 | passed: ADX 28.5, volume 1.82x, RSI 61.1, alignment 3/3 | LENS VIRTUALUSDT LONG: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 30.7, volume 0.95x, RSI 58.0, alignment 3/3 | LENS HUMAUSDT LONG: 3/5 PASS (TREND ALIGNMENT, PULLBACK ENTRY, EXHAUSTION GUARD)
+1 | passed: ADX 39.4, volume 3.60x, RSI 65.4, alignment 3/3 | LENS STOUSDT LONG: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 27.0, volume 3.29x, RSI 57.8, alignment 3/3 | LENS AIGENSYNUSDT LONG: 3/5 PASS (TREND ALIGNMENT, PULLBACK ENTRY, EXHAUSTION GUARD)
+1 | passed: ADX 24.8, volume 2.40x, RSI 65.4, alignment 3/3 | LENS SSVUSDT LONG: 2/5 PASS (TREND ALIGNMENT, BREAKOUT CONFIRMATION)
+1 | passed: ADX 25.5, volume 1.65x, RSI 63.2, alignment 3/3 | LENS EIGENUSDT LONG: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 39.8, volume 1.04x, RSI 65.7, alignment 3/3 | LENS DASHUSDT LONG: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 35.6, volume 3.03x, RSI 67.7, alignment 3/3 | LENS BMNRUSDT LONG: 3/5 PASS (TREND ALIGNMENT, MOMENTUM VOLUME, BREAKOUT CONFIRMATION)
+1 | passed: ADX 31.0, volume 2.10x, RSI 65.8, alignment 3/3 | LENS ARKUSDT LONG: 3/5 PASS (TREND ALIGNMENT, MOMENTUM VOLUME, BREAKOUT CONFIRMATION)
+
+MOST COMMON WIN ENTRY-GATE REASONS:
+1 | passed: ADX 24.6, volume 1.16x, RSI 55.8, alignment 3/3 | LENS CTRUSDT LONG: 3/5 PASS (TREND ALIGNMENT, PULLBACK ENTRY, EXHAUSTION GUARD)
+1 | passed: ADX 33.7, volume 0.94x, RSI 52.8, alignment 3/3 | LENS PHAUSDT LONG: 3/5 PASS (TREND ALIGNMENT, PULLBACK ENTRY, EXHAUSTION GUARD)
+1 | passed: ADX 32.3, volume 2.76x, RSI 64.4, alignment 3/3 | LENS JSTUSDT LONG: 3/5 PASS (TREND ALIGNMENT, MOMENTUM VOLUME, EXHAUSTION GUARD)
+1 | passed: ADX 22.8, volume 1.56x, RSI 61.2, alignment 3/3 | LENS FOLKSUSDT LONG: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 31.8, volume 4.76x, RSI 68.1, alignment 3/3 | LENS BROCCOLIUSDT LONG: 3/5 PASS (TREND ALIGNMENT, MOMENTUM VOLUME, BREAKOUT CONFIRMATION)
+1 | passed: ADX 25.4, volume 0.95x, RSI 38.3, alignment 3/3 | LENS FIGHTUSDT SHORT: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 39.0, volume 7.28x, RSI 59.2, alignment 3/3 | LENS AWEUSDT LONG: 4/5 PASS (TREND ALIGNMENT, MOMENTUM VOLUME, PULLBACK ENTRY, EXHAUSTION GUARD)
+1 | passed: ADX 26.4, volume 1.09x, RSI 60.1, alignment 3/3 | LENS MONUSDT LONG: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 32.3, volume 1.81x, RSI 66.6, alignment 3/3 | LENS BREVUSDT LONG: 3/5 PASS (TREND ALIGNMENT, MOMENTUM VOLUME, BREAKOUT CONFIRMATION)
+1 | passed: ADX 32.0, volume 1.95x, RSI 39.1, alignment 3/3 | LENS ZROUSDT SHORT: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 29.8, volume 4.55x, RSI 64.7, alignment 3/3 | LENS BROCCOLIUSDT LONG: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 47.8, volume 1.39x, RSI 57.6, alignment 3/3 | LENS BEATUSDT LONG: 4/5 PASS (TREND ALIGNMENT, MOMENTUM VOLUME, PULLBACK ENTRY, EXHAUSTION GUARD)
+1 | passed: ADX 27.0, volume 2.35x, RSI 60.1, alignment 3/3 | LENS MMTUSDT LONG: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 37.3, volume 1.18x, RSI 66.8, alignment 3/3 | LENS ASTRUSDT LONG: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 36.9, volume 1.23x, RSI 60.8, alignment 3/3 | LENS DOGEUSDT LONG: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 39.3, volume 3.65x, RSI 56.4, alignment 3/3 | LENS SENTUSDT LONG: 2/5 PASS (TREND ALIGNMENT, PULLBACK ENTRY)
+1 | passed: ADX 38.7, volume 1.79x, RSI 57.9, alignment 3/3 | LENS ETHUSDT LONG: 3/5 PASS (TREND ALIGNMENT, PULLBACK ENTRY, EXHAUSTION GUARD)
+1 | passed: ADX 27.0, volume 1.76x, RSI 60.0, alignment 3/3 | LENS BARDUSDT LONG: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 25.1, volume 1.10x, RSI 63.3, alignment 3/3 | LENS ALGOUSDT LONG: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 31.1, volume 0.99x, RSI 63.9, alignment 3/3 | LENS ALTUSDT LONG: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 44.8, volume 0.90x, RSI 60.3, alignment 3/3 | LENS STRKUSDT LONG: 3/5 PASS (TREND ALIGNMENT, PULLBACK ENTRY, EXHAUSTION GUARD)
+1 | passed: ADX 30.5, volume 2.97x, RSI 66.0, alignment 3/3 | LENS ASTERUSDT LONG: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 32.7, volume 1.85x, RSI 61.4, alignment 3/3 | LENS BANANAUSDT LONG: 3/5 PASS (TREND ALIGNMENT, MOMENTUM VOLUME, EXHAUSTION GUARD)
+1 | passed: ADX 22.6, volume 4.29x, RSI 67.5, alignment 3/3 | LENS IOSTUSDT LONG: 2/5 PASS (TREND ALIGNMENT, BREAKOUT CONFIRMATION)
+1 | passed: ADX 29.3, volume 1.86x, RSI 56.5, alignment 3/3 | LENS MERLUSDT LONG: 3/5 PASS (TREND ALIGNMENT, PULLBACK ENTRY, EXHAUSTION GUARD)
+1 | passed: ADX 39.3, volume 0.93x, RSI 63.5, alignment 3/3 | LENS GWEIUSDT LONG: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 27.2, volume 1.01x, RSI 56.2, alignment 3/3 | LENS RIVERUSDT LONG: 3/5 PASS (TREND ALIGNMENT, PULLBACK ENTRY, EXHAUSTION GUARD)
+1 | passed: ADX 36.8, volume 0.96x, RSI 57.1, alignment 3/3 | LENS XMRUSDT LONG: 3/5 PASS (TREND ALIGNMENT, PULLBACK ENTRY, EXHAUSTION GUARD)
+1 | passed: ADX 29.1, volume 0.88x, RSI 32.4, alignment 3/3 | LENS SAGAUSDT SHORT: 2/5 PASS (TREND ALIGNMENT, EXHAUSTION GUARD)
+1 | passed: ADX 41.7, volume 1.54x, RSI 65.5, alignment 3/3 | LENS VETUSDT LONG: 3/5 PASS (TREND ALIGNMENT, MOMENTUM VOLUME, BREAKOUT CONFIRMATION)
+
+Interpretation warning: associations are not causal proof. Inspect detail CSV before changing filters.

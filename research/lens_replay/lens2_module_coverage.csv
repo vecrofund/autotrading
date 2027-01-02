@@ -1,0 +1,16 @@
+module,PASS,FAIL,UNKNOWN
+liquidity_sweep,133,4000,4617
+failed_breakout,154,4181,4415
+breakout_retest,0,4247,4503
+fvg_order_block,592,3720,4438
+vwap,2753,1551,4446
+relative_strength,2192,1379,5179
+btc_correlation,1446,1977,5327
+cvd_divergence,0,0,8750
+open_interest,0,0,8750
+volatility_squeeze,724,3232,4794
+mean_reversion,654,3484,4612
+trend_pullback,877,7873,0
+market_structure_shift,768,3456,4526
+liquidation_cascade,0,0,8750
+statistical_momentum,2503,1654,4593

@@ -1,0 +1,1685 @@
+#!/usr/bin/env python3
+import os, sys, sqlite3, subprocess, threading, time, webbrowser, shutil, json
+from pathlib import Path
+from datetime import datetime, timezone
+from flask import Flask, jsonify, render_template_string, request
+import requests
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parent
+load_dotenv(ROOT / ".env")
+DB_PATH = Path(os.getenv("DB_PATH", "paper_trading.sqlite3"))
+if not DB_PATH.is_absolute(): DB_PATH = ROOT / DB_PATH
+DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+# First run: bring forward the user's existing V5.3 history if V5.5 DB does not exist.
+legacy_db = ROOT.parent / "btc_xrp_v5_3_standalone" / "paper_trading.sqlite3"
+if not DB_PATH.exists() and legacy_db.exists():
+    shutil.copy2(legacy_db, DB_PATH)
+    print(f"Imported existing V5.3 paper history from {legacy_db}", flush=True)
+
+app = Flask(__name__)
+bot_proc = None
+bot_lock = threading.Lock()
+PAUSE_FILE = ROOT / ".trading_paused"
+bot_log = []
+BOT_FILE = ROOT / "ai_paper_trader.py"
+CONFIG_FILE = ROOT / "selected_markets.json"
+SETTINGS_FILE = ROOT / "paper_settings.json"
+AI_SETTINGS_FILE = ROOT / "ai_settings.json"
+DEFAULT_SETTINGS = {"starting_capital": 200.0, "trade_margin_pct": 10.0, "leverage": 3.0}
+DEFAULT_AI_SETTINGS = {"mode": "HYBRID", "enabled": True, "daily_budget_usd": 3.00, "lifetime_budget_usd": 4.50,
+                       "max_output_tokens": 650, "max_calls_per_hour": 30, "manage_open_positions": True}
+BYBIT_BASE_URL = os.getenv("BYBIT_BASE_URL", "https://api.bybit.com")
+ASSETS=[]
+ALLOWED_SYMBOLS=set()
+DEFAULT_SYMBOLS=[]
+_assets_cache_at=0.0
+_ticker_cache={}
+_ticker_cache_at=0.0
+
+def refresh_assets(force=False):
+    global ASSETS, ALLOWED_SYMBOLS, _assets_cache_at
+    if ASSETS and not force and time.time()-_assets_cache_at<21600: return ASSETS
+    cursor=None; found=[]
+    while True:
+        params={"category":"linear","settleCoin":"USDT","limit":1000}
+        if cursor: params["cursor"]=cursor
+        r=requests.get(BYBIT_BASE_URL+"/v5/market/instruments-info",params=params,timeout=20)
+        r.raise_for_status(); payload=r.json()
+        if payload.get("retCode")!=0: raise RuntimeError(str(payload.get("retMsg")))
+        result=payload.get("result",{})
+        for item in result.get("list",[]):
+            if item.get("status")=="Trading" and item.get("quoteCoin")=="USDT" and item.get("settleCoin")=="USDT" and item.get("contractType")=="LinearPerpetual":
+                sym=item.get("symbol","")
+                if sym.endswith("USDT"):
+                    base=item.get("baseCoin",sym[:-4]); found.append({"symbol":sym,"name":base,"ticker":base})
+        cursor=result.get("nextPageCursor")
+        if not cursor: break
+    ASSETS=sorted(found,key=lambda x:x["symbol"])
+    ALLOWED_SYMBOLS={x["symbol"] for x in ASSETS}
+    _assets_cache_at=time.time()
+    return ASSETS
+
+def get_bybit_prices():
+    global _ticker_cache,_ticker_cache_at
+    if not _ticker_cache or time.time()-_ticker_cache_at>1.5:
+        r=requests.get(BYBIT_BASE_URL+"/v5/market/tickers",params={"category":"linear"},timeout=10)
+        r.raise_for_status(); payload=r.json()
+        if payload.get("retCode")!=0: raise RuntimeError(str(payload.get("retMsg")))
+        _ticker_cache={x["symbol"]:float(x["lastPrice"]) for x in payload.get("result",{}).get("list",[]) if x.get("lastPrice")}
+        _ticker_cache_at=time.time()
+    return _ticker_cache
+
+
+
+# V5.8.64: cached live technical analysis for open PAPER positions.
+_position_analysis_cache = {}
+_position_analysis_lock = threading.Lock()
+
+def _ema(values, period):
+    if not values: return 0.0
+    k = 2.0 / (period + 1.0)
+    out = float(values[0])
+    for value in values[1:]:
+        out = float(value) * k + out * (1.0-k)
+    return out
+
+def _technical_snapshot(symbol):
+    """Calculate indicators from completed 1h Bybit candles; cached for 60 seconds."""
+    now = time.time()
+    with _position_analysis_lock:
+        cached = _position_analysis_cache.get(symbol)
+        if cached and now-cached[0] < 60:
+            return cached[1]
+    response = requests.get(
+        BYBIT_BASE_URL + "/v5/market/kline",
+        params={"category":"linear","symbol":symbol,"interval":"60","limit":240},
+        timeout=10
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if payload.get("retCode") != 0:
+        raise RuntimeError(str(payload.get("retMsg") or "Bybit kline error"))
+    raw = list(reversed(payload.get("result",{}).get("list",[])))
+    now_ms = int(time.time()*1000)
+    rows = [x for x in raw if int(x[0])+3600000-1 < now_ms]
+    if len(rows) < 205:
+        raise RuntimeError("Nepakanka uždarytų 1H žvakių techninei analizei")
+    op=[float(x[1]) for x in rows]; hi=[float(x[2]) for x in rows]
+    lo=[float(x[3]) for x in rows]; cl=[float(x[4]) for x in rows]
+    vol=[float(x[5]) for x in rows]
+    ema20,ema50,ema200 = _ema(cl[-220:],20),_ema(cl[-220:],50),_ema(cl[-220:],200)
+    changes=[cl[i]-cl[i-1] for i in range(1,len(cl))]
+    gains=[max(x,0) for x in changes[-14:]]
+    losses=[max(-x,0) for x in changes[-14:]]
+    avg_gain=sum(gains)/14; avg_loss=sum(losses)/14
+    rsi=100.0 if avg_loss==0 else 100-(100/(1+avg_gain/avg_loss))
+    tr=[]; plus_dm=[]; minus_dm=[]
+    for i in range(1,len(cl)):
+        tr.append(max(hi[i]-lo[i],abs(hi[i]-cl[i-1]),abs(lo[i]-cl[i-1])))
+        up=hi[i]-hi[i-1]; down=lo[i-1]-lo[i]
+        plus_dm.append(up if up>down and up>0 else 0.0)
+        minus_dm.append(down if down>up and down>0 else 0.0)
+    atr=sum(tr[-14:])/14
+    pdi=100*(sum(plus_dm[-14:])/14)/atr if atr else 0
+    mdi=100*(sum(minus_dm[-14:])/14)/atr if atr else 0
+    adx=100*abs(pdi-mdi)/(pdi+mdi) if pdi+mdi else 0
+    macd_series=[]
+    for end in range(35, len(cl)+1):
+        segment=cl[:end]
+        macd_series.append(_ema(segment[-80:],12)-_ema(segment[-80:],26))
+    signal_line=_ema(macd_series[-40:],9)
+    macd_hist=macd_series[-1]-signal_line
+    vol_avg=sum(vol[-21:-1])/20 if len(vol)>=21 else 0
+    volume_ratio=vol[-1]/vol_avg if vol_avg else 0
+    bullish = ema20>ema50>ema200 and rsi>=52 and macd_hist>0
+    bearish = ema20<ema50<ema200 and rsi<=48 and macd_hist<0
+    if bullish: forecast="BULLISH"
+    elif bearish: forecast="BEARISH"
+    else: forecast="NEUTRAL"
+    score = 50 + (12 if ema20>ema50 else -12) + (12 if ema50>ema200 else -12) + (10 if rsi>55 else -10 if rsi<45 else 0) + (10 if macd_hist>0 else -10)
+    score=max(0,min(100,score))
+    reasons=[]
+    reasons.append("EMA struktūra bullish" if ema20>ema50>ema200 else "EMA struktūra bearish" if ema20<ema50<ema200 else "EMA kryptys mišrios")
+    reasons.append(f"RSI {'palaiko pirkėjus' if rsi>=55 else 'palaiko pardavėjus' if rsi<=45 else 'neutralus'} ({rsi:.1f})")
+    reasons.append(f"MACD histogram {'teigiama' if macd_hist>0 else 'neigiama'}")
+    reasons.append(f"ADX {adx:.1f}; volume {volume_ratio:.2f}x")
+    return {"price":cl[-1],"ema20":ema20,"ema50":ema50,"ema200":ema200,
+            "rsi":rsi,"adx":adx,"macd_hist":macd_hist,"atr":atr,
+            "volume_ratio":volume_ratio,"forecast":forecast,"confidence":score,
+            "explanation":". ".join(reasons)+".","candle_ts":int(rows[-1][0])}
+
+def get_paper_settings():
+    try:
+        cfg = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        return {
+            "starting_capital": max(50.0, min(100000.0, float(cfg.get("starting_capital", 200)))),
+            "trade_margin_pct": max(1.0, min(100.0, float(cfg.get("trade_margin_pct", 10.0)))),
+            "leverage": max(1.0, min(10.0, float(cfg.get("leverage", 3)))),
+        }
+    except Exception:
+        return DEFAULT_SETTINGS.copy()
+
+def get_ai_settings():
+    try:
+        cfg = json.loads(AI_SETTINGS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        cfg = {}
+    return {
+        "mode": str(cfg.get("mode", "HYBRID")).upper() if str(cfg.get("mode", "HYBRID")).upper() in ("LOCAL","HYBRID","AI") else "HYBRID",
+        "enabled": bool(cfg.get("enabled", DEFAULT_AI_SETTINGS["enabled"])),
+        "daily_budget_usd": max(0.0, min(3.0, float(cfg.get("daily_budget_usd", DEFAULT_AI_SETTINGS["daily_budget_usd"])) )),
+        "lifetime_budget_usd": max(0.0, min(5.0, float(cfg.get("lifetime_budget_usd", DEFAULT_AI_SETTINGS["lifetime_budget_usd"])) )),
+        "max_output_tokens": max(150, min(2000, int(cfg.get("max_output_tokens", DEFAULT_AI_SETTINGS["max_output_tokens"])) )),
+        "max_calls_per_hour": max(1, min(600, int(cfg.get("max_calls_per_hour", DEFAULT_AI_SETTINGS["max_calls_per_hour"])) )),
+        "manage_open_positions": bool(cfg.get("manage_open_positions", DEFAULT_AI_SETTINGS["manage_open_positions"])),
+    }
+
+def get_selected_symbols():
+    try:
+        data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        chosen = [s for s in data.get("symbols", []) if s in ALLOWED_SYMBOLS]
+        return chosen or sorted(ALLOWED_SYMBOLS)
+    except Exception:
+        return sorted(ALLOWED_SYMBOLS)
+
+def ensure_shared_portfolio(con):
+    """Create the shared 200 USDT wallet even before the trading engine starts."""
+    con.execute("""CREATE TABLE IF NOT EXISTS portfolio (
+        id INTEGER PRIMARY KEY CHECK(id=1), cash REAL NOT NULL,
+        starting_capital REAL NOT NULL
+    )""")
+    state_cols = {r[1] for r in con.execute("PRAGMA table_info(state)")} if con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='state'").fetchone() else set()
+    if "state" not in {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
+        con.commit()
+        return
+    for name, decl in [("margin", "REAL DEFAULT 0"), ("leverage", "REAL DEFAULT 1"), ("entry_fee", "REAL DEFAULT 0"), ("direction", "TEXT DEFAULT 'LONG'"), ("entry_ts", "TEXT")]:
+        if name not in state_cols:
+            con.execute(f"ALTER TABLE state ADD COLUMN {name} {decl}")
+    if con.execute("SELECT 1 FROM portfolio WHERE id=1").fetchone() is None:
+        capital = float(get_paper_settings().get("starting_capital", 200.0))
+        positions = con.execute("SELECT symbol,qty,entry FROM state WHERE qty>0").fetchall()
+        used = 0.0
+        for pos in positions:
+            notional = float(pos["qty"] or 0) * float(pos["entry"] or 0)
+            margin = min(notional, max(0.0, capital-used))
+            used += margin
+            con.execute("UPDATE state SET margin=?,leverage=1,entry_fee=? WHERE symbol=?",
+                        (margin, margin*float(os.getenv("BYBIT_TAKER_FEE_RATE", "0.00055")), pos["symbol"]))
+        free_cash = max(0.0, capital-used-sum(
+            float(r[0] or 0) for r in con.execute("SELECT entry_fee FROM state WHERE qty>0").fetchall()))
+        con.execute("INSERT INTO portfolio(id,cash,starting_capital) VALUES(1,?,?)",
+                    (free_cash, capital))
+        # Remove legacy duplicated per-symbol wallets from V5.6; shared wallet is authoritative.
+        con.execute("UPDATE state SET cash=0")
+    con.commit()
+
+def dbconn():
+    con = sqlite3.connect(DB_PATH, timeout=5)
+    con.row_factory = sqlite3.Row
+    return con
+
+def log(msg):
+    bot_log.append({"time": datetime.now().strftime("%H:%M:%S"), "message": str(msg).rstrip()})
+    del bot_log[:-250]
+
+def read_bot_output(proc):
+    try:
+        for line in iter(proc.stdout.readline, ""):
+            if not line: break
+            log(line)
+    finally:
+        try: proc.stdout.close()
+        except Exception: pass
+
+def bot_status():
+    return bool(bot_proc and bot_proc.poll() is None)
+
+@app.route("/")
+def index():
+    return render_template_string(PAGE)
+
+@app.route("/api/status")
+def status():
+    # The chart selector and market picker use this dashboard process' ASSETS.
+    # The trading engine refreshes its own universe in a separate process, so
+    # populate the dashboard cache here as well (once per six-hour cache window).
+    if not ASSETS:
+        try:
+            refresh_assets()
+        except Exception as asset_error:
+            app.logger.warning("Dashboard asset list refresh failed: %s", asset_error)
+    with bot_lock:
+        running = bot_status()
+    con = None
+    try:
+        con = dbconn()
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "state" in tables:
+            ensure_shared_portfolio(con)
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        state = [dict(r) for r in con.execute("SELECT * FROM state ORDER BY symbol")] if "state" in tables else []
+        decisions = [dict(r) for r in con.execute("SELECT ts,symbol,action,confidence,reason,price,stop,target,equity FROM decisions ORDER BY ts DESC LIMIT 100")] if "decisions" in tables else []
+        trades = [dict(r) for r in con.execute("SELECT * FROM trades ORDER BY id DESC LIMIT 100")] if "trades" in tables else []
+        # V5.8.47: enrich decisions with the matching technical snapshot and execution status.
+        snapshot_by_key = {}
+        if "market_snapshots" in tables:
+            snap_rows = con.execute(
+                "SELECT ts,symbol,ema20,ema50,ema200,rsi,adx,macd_hist,atr,volume_ratio,"
+                "support_20,resistance_20,gate_passed,gate_reason,rationale "
+                "FROM market_snapshots ORDER BY ts DESC LIMIT 500"
+            ).fetchall()
+            for sr in snap_rows:
+                snapshot_by_key.setdefault((str(sr["ts"]), str(sr["symbol"]).upper()), dict(sr))
+        open_by_symbol = {
+            str(p.get("symbol") or "").upper(): dict(p)
+            for p in state if float(p.get("qty") or 0) > 0
+        }
+        closed_entries = []
+        if "trades" in tables:
+            trade_cols = {r[1] for r in con.execute("PRAGMA table_info(trades)")}
+            if {"symbol","entry_ts","direction"}.issubset(trade_cols):
+                closed_entries = [
+                    (str(t["symbol"] or "").upper(), str(t["direction"] or "LONG").upper(), str(t["entry_ts"] or ""))
+                    for t in con.execute("SELECT symbol,entry_ts,direction FROM trades WHERE entry_ts IS NOT NULL")
+                ]
+        for dec in decisions:
+            snap = snapshot_by_key.get((str(dec.get("ts") or ""), str(dec.get("symbol") or "").upper()), {})
+            action = str(dec.get("action") or "").upper()
+            direction = "LONG" if action == "BUY" else "SHORT" if action == "SELL" else ""
+            symbol = str(dec.get("symbol") or "").upper()
+            opened = False
+            if direction:
+                opened = symbol in open_by_symbol and str(open_by_symbol[symbol].get("direction") or "LONG").upper() == direction
+                if not opened:
+                    opened = any(
+                        s == symbol and d == direction and ts and abs(
+                            (datetime.fromisoformat(str(dec["ts"]).replace("Z","+00:00")) -
+                             datetime.fromisoformat(ts.replace("Z","+00:00"))).total_seconds()
+                        ) <= 10
+                        for s,d,ts in closed_entries
+                        if dec.get("ts")
+                    )
+            reason_upper = str(dec.get("reason") or "").strip().upper()
+            is_position_event = (
+                action == "UPDATE" and (
+                    reason_upper.startswith("POSITION MANAGEMENT:")
+                    or reason_upper.startswith("TP REACHED:")
+                    or "MOVED SL TO FEE-ADJUSTED BREAKEVEN" in reason_upper
+                )
+            )
+            dec["source"] = (
+                "POSITION" if is_position_event
+                else "LOCAL" if reason_upper.startswith("LOCAL")
+                else "AI"
+            )
+            if action == "UPDATE":
+                dec["status"] = "Opened" if symbol in open_by_symbol else "Closed/Not active"
+            else:
+                dec["status"] = ("Opened" if opened else "Not opened") if direction else "—"
+            dec["gate_passed"] = snap.get("gate_passed")
+            dec["gate_reason"] = snap.get("gate_reason") or ""
+            dec["analysis"] = {k:snap.get(k) for k in (
+                "ema20","ema50","ema200","rsi","adx","macd_hist","atr",
+                "volume_ratio","support_20","resistance_20"
+            )} if snap else {}
+        all_trades = [dict(r) for r in con.execute("SELECT exit_ts,pnl FROM trades WHERE exit_ts IS NOT NULL AND exit_ts<>'' ORDER BY exit_ts ASC")] if "trades" in tables else []
+        if "api_usage" in tables:
+            usage_columns = {r[1] for r in con.execute("PRAGMA table_info(api_usage)")}
+            if "cached_input_tokens" not in usage_columns:
+                con.execute("ALTER TABLE api_usage ADD COLUMN cached_input_tokens INTEGER DEFAULT 0")
+            if "reasoning_tokens" not in usage_columns:
+                con.execute("ALTER TABLE api_usage ADD COLUMN reasoning_tokens INTEGER DEFAULT 0")
+            con.commit()
+        api_cost = con.execute("SELECT COALESCE(SUM(cost_usd),0) FROM api_usage").fetchone()[0] if "api_usage" in tables else 0
+        daily_api_cost = con.execute("SELECT COALESCE(SUM(cost_usd),0) FROM api_usage WHERE date(ts)=date('now')").fetchone()[0] if "api_usage" in tables else 0
+        api_tokens = con.execute(
+            "SELECT COALESCE(SUM(input_tokens),0) input_tokens, "
+            "COALESCE(SUM(output_tokens),0) output_tokens, "
+            "COALESCE(SUM(cached_input_tokens),0) cached_input_tokens, "
+            "COALESCE(SUM(reasoning_tokens),0) reasoning_tokens FROM api_usage"
+        ).fetchone() if "api_usage" in tables else {"input_tokens":0,"output_tokens":0,"cached_input_tokens":0,"reasoning_tokens":0}
+        portfolio = dict(con.execute("SELECT * FROM portfolio WHERE id=1").fetchone()) if "portfolio" in tables and con.execute("SELECT 1 FROM portfolio WHERE id=1").fetchone() else None
+        fee_rate = float(os.getenv("BYBIT_TAKER_FEE_RATE", "0.00055"))
+        realized_pnl = sum(float(t.get("pnl") or 0) for t in all_trades)
+        wins = sum(1 for t in all_trades if float(t.get("pnl") or 0) > 0)
+        closed = len(all_trades)
+        unrealized_pnl = 0.0
+        if portfolio:
+            equity = float(portfolio["cash"])
+            latest_prices = {x["symbol"]: float(x["price"] or 0) for x in decisions}
+            for pos in state:
+                qty = float(pos.get("qty") or 0)
+                if qty <= 0:
+                    continue
+                symbol = pos["symbol"]
+                mark = 0.0
+                # Use a fresh public ticker for dashboard mark-to-market; fallback to last closed candle.
+                try:
+                    mark=float(get_bybit_prices().get(symbol) or 0)
+                    if mark<=0: raise RuntimeError("No Bybit ticker")
+                except Exception:
+                    mark=float(latest_prices.get(symbol) or pos.get("entry") or 0)
+                direction = 1 if str(pos.get("direction") or "LONG").upper() == "LONG" else -1
+                entry = float(pos.get("entry") or 0)
+                gross = direction * qty * (mark-entry)
+                entry_fee = float(pos.get("entry_fee") or 0)
+                exit_fee = qty * mark * fee_rate
+                net = gross - entry_fee - exit_fee
+                unrealized_pnl += net
+                pos["mark_price"] = mark
+                pos["gross_pnl"] = gross
+                pos["entry_fee"] = entry_fee
+                pos["estimated_exit_fee"] = exit_fee
+                pos["estimated_fees"] = entry_fee + exit_fee
+                pos["net_pnl"] = net
+                # Cash already excludes entry fee and reserved margin; deduct estimated exit fee too.
+                equity += float(pos.get("margin") or 0) + gross - exit_fee
+            # Attach immutable ENTRY snapshot and refreshed LIVE technical forecast.
+            for pos in state:
+                if float(pos.get("qty") or 0) <= 0:
+                    continue
+                symbol = str(pos.get("symbol") or "").upper()
+                entry_ts = str(pos.get("entry_ts") or "")
+                entry_snap = {}
+                if "market_snapshots" in tables and entry_ts:
+                    try:
+                        row = con.execute(
+                            "SELECT ts,price,ema20,ema50,ema200,rsi,adx,macd_hist,atr,volume_ratio,rationale "
+                            "FROM market_snapshots WHERE symbol=? AND ts<=? ORDER BY ts DESC LIMIT 1",
+                            (symbol, entry_ts)
+                        ).fetchone()
+                        if row: entry_snap = dict(row)
+                    except Exception:
+                        entry_snap = {}
+                pos["entry_analysis"] = entry_snap
+                try:
+                    pos["live_analysis"] = _technical_snapshot(symbol)
+                except Exception as analysis_error:
+                    pos["live_analysis"] = {"error": str(analysis_error)}
+                live = pos.get("live_analysis") or {}
+                direction = str(pos.get("direction") or "LONG").upper()
+                forecast = str(live.get("forecast") or "NEUTRAL")
+                aligned = (direction == "LONG" and forecast == "BULLISH") or (direction == "SHORT" and forecast == "BEARISH")
+                pos["analysis_status"] = "HOLD" if aligned else ("WARNING" if forecast == "NEUTRAL" else "DANGER")
+                pos["analysis_direction"] = direction
+
+            # V5.8.64: add a live UPDATE decision row for every open position.
+            # This is presentation-only; it does not change order, SL or TP logic.
+            for pos in state:
+                if float(pos.get("qty") or 0) <= 0:
+                    continue
+                live = pos.get("live_analysis") or {}
+                entry = pos.get("entry_analysis") or {}
+                direction = str(pos.get("direction") or "LONG").upper()
+                forecast = str(live.get("forecast") or "NEUTRAL").upper()
+                status = str(pos.get("analysis_status") or "WARNING").upper()
+                mark = float(pos.get("mark_price") or pos.get("entry") or 0)
+                reasons = {
+                    "HOLD": "LOCAL UPDATE: prognozė sutampa su pozicijos kryptimi; laikyti, kol nepasikeis signalas arba SL/TP.",
+                    "WARNING": "LOCAL UPDATE: kryptinis patvirtinimas silpnas arba neutralus; stebėti, SL/TP nekeisti automatiškai.",
+                    "DANGER": "LOCAL UPDATE: prognozė prieštarauja pozicijos krypčiai; vertinti riziką, automatinis uždarymas neatliekamas.",
+                    "EXIT": "LOCAL UPDATE: techninis scenarijus nebegalioja; peržiūrėti poziciją."
+                }
+                decisions.insert(0, {
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "symbol": str(pos.get("symbol") or "").upper(),
+                    "action": "UPDATE",
+                    "confidence": 1.0,
+                    "reason": reasons.get(status, reasons["WARNING"]) + f" Forecast: {forecast}.",
+                    "price": mark,
+                    "stop": pos.get("stop"),
+                    "target": pos.get("target"),
+                    "equity": None,
+                    "source": "POSITION",
+                    "status": "Opened",
+                    "gate_passed": None,
+                    "gate_reason": f"{status} · {forecast}",
+                    "analysis": {k: live.get(k) for k in (
+                        "ema20","ema50","ema200","rsi","adx","macd_hist","atr",
+                        "volume_ratio","support_20","resistance_20"
+                    )},
+                    "entry_analysis": entry,
+                    "forecast": forecast,
+                    "analysis_status": status,
+                    "entry_price": pos.get("entry"),
+                    "mark_price": mark,
+                    "net_pnl": pos.get("net_pnl"),
+                })
+            portfolio["equity"] = equity
+            portfolio["reserved_margin"] = sum(float(x.get("margin") or 0) for x in state if float(x.get("qty") or 0) > 0)
+            portfolio["free_margin"] = float(portfolio.get("cash") or 0)
+            portfolio["realized_pnl"] = realized_pnl
+            portfolio["unrealized_pnl"] = unrealized_pnl
+            portfolio["total_pnl"] = equity - float(portfolio.get("starting_capital") or 0)
+
+        # Chronological, de-duplicated realized-equity history.
+        equity_history = []
+        if portfolio:
+            base = float(portfolio.get("starting_capital") or 0)
+            running_equity = base
+            parsed_trades = []
+            for trade in all_trades:
+                try:
+                    dt = datetime.fromisoformat(str(trade.get("exit_ts") or "").strip().replace("Z", "+00:00"))
+                    parsed_trades.append((int(dt.timestamp()), float(trade.get("pnl") or 0)))
+                except Exception:
+                    continue
+            parsed_trades.sort(key=lambda x: x[0])
+            if parsed_trades:
+                last_ts = parsed_trades[0][0] - 1
+                equity_history.append({"time": last_ts, "value": base})
+                for ts, pnl in parsed_trades:
+                    ts = max(ts, last_ts + 1)
+                    running_equity += pnl
+                    equity_history.append({"time": ts, "value": round(running_equity, 8)})
+                    last_ts = ts
+            else:
+                last_ts = int(time.time()) - 86400
+                equity_history.append({"time": last_ts, "value": base})
+            equity_history.append({"time": max(int(time.time()), last_ts + 1), "value": round(float(portfolio["equity"]), 8)})
+        con.close()
+        con = None
+        response = jsonify(ok=True, running=running, db=str(DB_PATH), state=state,
+                       decisions=decisions, trades=trades, api_cost=api_cost, daily_api_cost=daily_api_cost, api_tokens=dict(api_tokens), selected_symbols=get_selected_symbols(), assets=ASSETS,
+                       settings=get_paper_settings(), ai_settings=get_ai_settings(), portfolio=portfolio, equity_history=equity_history,
+                       fee_model={"venue":"Bybit USDT Perpetual","tier":"VIP 0","execution":"Taker / market","rate":fee_rate},
+                       closed_trades=closed, wins=wins, losses=closed-wins,
+                       win_rate=(wins/closed*100 if closed else 0), realized_pnl=realized_pnl,
+                       unrealized_pnl=unrealized_pnl, total_pnl=(float(portfolio["total_pnl"]) if portfolio else realized_pnl+unrealized_pnl),
+                       logs=bot_log[-80:])
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+        return response
+    except Exception as e:
+        return jsonify(ok=False, running=running, error=str(e), logs=bot_log[-80:]), 500
+    finally:
+        if con is not None:
+            con.close()
+
+
+
+@app.route("/api/trade/<int:trade_id>")
+def trade_details(trade_id):
+    con = None
+    try:
+        con = dbconn()
+        trade = con.execute("SELECT * FROM trades WHERE id=?", (trade_id,)).fetchone()
+        if not trade:
+            return jsonify(ok=False, error="Sandoris nerastas."), 404
+        t = dict(trade)
+        start_ts, end_ts = str(t.get("entry_ts") or ""), str(t.get("exit_ts") or "")
+        if not end_ts:
+            end_ts = datetime.now(timezone.utc).isoformat()
+        symbol = str(t.get("symbol") or "").upper()
+        decisions = []
+        snapshots = []
+        if start_ts and end_ts:
+            decisions = [dict(r) for r in con.execute(
+                "SELECT ts,symbol,action,confidence,reason,price,stop,target,equity "
+                "FROM decisions WHERE symbol=? AND ts>=? AND ts<=? ORDER BY ts ASC",
+                (symbol, start_ts, end_ts)).fetchall()]
+            snapshots = [dict(r) for r in con.execute(
+                "SELECT ts,price,ema20,ema50,ema200,rsi,adx,macd_hist,atr,volume_ratio,"
+                "support_20,resistance_20,action,confidence,gate_passed,gate_reason,"
+                "position_direction,rationale FROM market_snapshots "
+                "WHERE symbol=? AND ts>=? AND ts<=? ORDER BY ts ASC",
+                (symbol, start_ts, end_ts)).fetchall()]
+        return jsonify(ok=True, trade=t, decisions=decisions, snapshots=snapshots)
+    except Exception as e:
+        return jsonify(ok=False, error=str(e)), 500
+    finally:
+        if con is not None:
+            con.close()
+
+
+@app.route("/api/trade-chart/<int:trade_id>")
+def trade_chart(trade_id):
+    con = None
+    try:
+        con = dbconn()
+        row = con.execute("SELECT id,symbol,entry_ts,exit_ts FROM trades WHERE id=?", (trade_id,)).fetchone()
+        if not row:
+            return jsonify(ok=False, error="Sandoris nerastas."), 404
+        t = dict(row)
+        symbol = str(t.get("symbol") or "").upper()
+        if symbol not in ALLOWED_SYMBOLS:
+            return jsonify(ok=False, error="Neleistina prekybos pora."), 400
+        start = datetime.fromisoformat(str(t["entry_ts"]).replace("Z","+00:00"))
+        end = datetime.fromisoformat(str(t["exit_ts"]).replace("Z","+00:00")) if t.get("exit_ts") else datetime.now(timezone.utc)
+        if start.tzinfo is None: start = start.replace(tzinfo=timezone.utc)
+        if end.tzinfo is None: end = end.replace(tzinfo=timezone.utc)
+        duration = max(0, (end-start).total_seconds())
+        if duration <= 3*3600: interval, label = "1", "1m"
+        elif duration <= 12*3600: interval, label = "3", "3m"
+        elif duration <= 2*86400: interval, label = "5", "5m"
+        elif duration <= 7*86400: interval, label = "15", "15m"
+        elif duration <= 30*86400: interval, label = "60", "1h"
+        elif duration <= 120*86400: interval, label = "240", "4h"
+        else: interval, label = "D", "1d"
+        start_ms = int(start.timestamp()*1000)
+        end_ms = int(end.timestamp()*1000)
+        response = requests.get(BYBIT_BASE_URL+"/v5/market/kline",
+            params={"category":"linear","symbol":symbol,"interval":interval,
+                    "start":start_ms,"end":end_ms,"limit":1000}, timeout=15)
+        response.raise_for_status()
+        payload = response.json()
+        if payload.get("retCode") != 0:
+            raise RuntimeError(str(payload.get("retMsg") or "Bybit API klaida"))
+        rows = list(reversed(payload.get("result",{}).get("list",[])))
+        candles = [{"time":int(x[0])//1000,"open":float(x[1]),"high":float(x[2]),
+                    "low":float(x[3]),"close":float(x[4]),"volume":float(x[5])}
+                   for x in rows if start_ms <= int(x[0]) <= end_ms]
+        return jsonify(ok=True,symbol=symbol,interval=label,candles=candles,
+                       entry_time=start_ms//1000,exit_time=end_ms//1000)
+    except Exception as e:
+        return jsonify(ok=False,error=str(e)),502
+    finally:
+        if con is not None: con.close()
+
+@app.route("/api/market")
+def market():
+    symbol=request.args.get("symbol","BTCUSDT").upper()
+    interval=request.args.get("interval","15m")
+    if interval not in ("15m","1h","4h","1d"): return jsonify(error="Invalid interval"),400
+    try:
+        refresh_assets()
+        if symbol not in ALLOWED_SYMBOLS: return jsonify(error="Invalid Bybit USDT perpetual symbol"),400
+        api_interval={"15m":"15","1h":"60","4h":"240","1d":"D"}[interval]
+        r=requests.get(BYBIT_BASE_URL+"/v5/market/kline",
+            params={"category":"linear","symbol":symbol,"interval":api_interval,"limit":100},timeout=12)
+        r.raise_for_status(); payload=r.json()
+        if payload.get("retCode")!=0: raise RuntimeError(str(payload.get("retMsg")))
+        rows=list(reversed(payload.get("result",{}).get("list",[])))
+        ms={"15m":900000,"1h":3600000,"4h":14400000,"1d":86400000}[interval]
+        now=int(time.time()*1000)
+        candles=[{"time":int(x[0])//1000,"open":float(x[1]),"high":float(x[2]),"low":float(x[3]),"close":float(x[4]),"volume":float(x[5])}
+                 for x in rows if int(x[0])+ms-1<now]
+        live_price = None
+        try:
+            live_price = float(get_bybit_prices().get(symbol) or 0) or None
+        except Exception:
+            live_price = None
+        return jsonify(symbol=symbol,interval=interval,candles=candles,
+                       price=live_price or (candles[-1]["close"] if candles else None),
+                       candle_price=candles[-1]["close"] if candles else None,
+                       price_source="BYBIT_TICKER" if live_price else "LAST_CLOSED_CANDLE",
+                       price_updated_at=int(time.time()*1000))
+    except Exception as e:
+        return jsonify(error=str(e)),502
+
+
+@app.route("/api/markets", methods=["POST"])
+def save_markets():
+    refresh_assets()
+    if bot_status():
+        return jsonify(ok=False, error="Pirmiausia sustabdyk botą, tada keisk aktyvias poras."), 409
+    data = request.get_json(silent=True) or {}
+    chosen = [s for s in data.get("symbols", []) if s in ALLOWED_SYMBOLS]
+    if not chosen:
+        return jsonify(ok=False, error="Pasirink bent vieną valiutą."), 400
+    CONFIG_FILE.write_text(json.dumps({"symbols": chosen}, indent=2), encoding="utf-8")
+    return jsonify(ok=True, symbols=chosen)
+
+@app.route("/api/settings", methods=["POST"])
+def save_settings():
+    if bot_status():
+        return jsonify(ok=False, error="Pirmiausia sustabdyk botą, tada keisk kapitalą, margin ar svertą."), 409
+    data = request.get_json(silent=True) or {}
+    try:
+        cfg = {
+            "starting_capital": float(data.get("starting_capital", 200)),
+            "trade_margin_pct": float(data.get("trade_margin_pct", 10)),
+            "leverage": float(data.get("leverage", 3)),
+        }
+        if not (50 <= cfg["starting_capital"] <= 100000):
+            raise ValueError("Virtualus kapitalas turi būti 50–100000 USDT.")
+        if not (1 <= cfg["trade_margin_pct"] <= 100):
+            raise ValueError("Trade margin turi būti 1–100 % virtualaus kapitalo.")
+        if not (1 <= cfg["leverage"] <= 10):
+            raise ValueError("Svertas turi būti nuo 1× iki 10×.")
+        # If a portfolio already exists, changing its starting capital is a reset.
+        # Permit it only when no positions are open, so existing margin is never silently altered.
+        if DB_PATH.exists():
+            con = dbconn()
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "state" in tables:
+                ensure_shared_portfolio(con)
+                tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "portfolio" in tables and con.execute("SELECT 1 FROM portfolio WHERE id=1").fetchone():
+                existing = con.execute("SELECT starting_capital FROM portfolio WHERE id=1").fetchone()
+                open_count = con.execute("SELECT COUNT(*) FROM state WHERE qty>0").fetchone()[0]
+                if open_count and abs(float(existing["starting_capital"])-cfg["starting_capital"]) > 1e-8:
+                    con.close()
+                    raise ValueError("Virtualaus kapitalo negalima keisti, kol yra atidarytų pozicijų. Trade margin ir svertą keisti galima – jie bus taikomi tik naujiems sandoriams.")
+                if not open_count:
+                    con.execute("UPDATE portfolio SET cash=?,starting_capital=? WHERE id=1",
+                                (cfg["starting_capital"], cfg["starting_capital"]))
+                    con.commit()
+            con.close()
+        SETTINGS_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        return jsonify(ok=True, settings=cfg)
+    except Exception as e:
+        return jsonify(ok=False, error=str(e)), 400
+
+
+@app.route("/api/ai-settings", methods=["POST"])
+def save_ai_settings():
+    if bot_status():
+        return jsonify(ok=False, error="Pirmiausia sustabdyk botą, tada keisk AI limitus."), 409
+    data = request.get_json(silent=True) or {}
+    try:
+        mode = str(data.get("mode", "HYBRID")).upper()
+        if mode not in ("LOCAL", "HYBRID", "AI"): raise ValueError("Režimas turi būti LOCAL, HYBRID arba AI.")
+        cfg = {
+            "mode": mode,
+            "enabled": bool(data.get("enabled", True)),
+            "daily_budget_usd": float(data.get("daily_budget_usd", 3.00)),
+            "lifetime_budget_usd": float(data.get("lifetime_budget_usd", 4.50)),
+            "max_output_tokens": int(data.get("max_output_tokens", 650)),
+            "max_calls_per_hour": int(data.get("max_calls_per_hour", 30)),
+            "manage_open_positions": bool(data.get("manage_open_positions", True)),
+        }
+        if not (0 <= cfg["daily_budget_usd"] <= 3): raise ValueError("Dienos biudžetas turi būti 0–3 USD.")
+        if not (0 <= cfg["lifetime_budget_usd"] <= 5): raise ValueError("Viso laikotarpio biudžetas turi būti 0–5 USD.")
+        if cfg["daily_budget_usd"] > cfg["lifetime_budget_usd"]: raise ValueError("Dienos biudžetas negali viršyti bendro biudžeto.")
+        if not (150 <= cfg["max_output_tokens"] <= 2000): raise ValueError("Atsakymo limitas turi būti 150–2000 tokenų.")
+        if not (1 <= cfg["max_calls_per_hour"] <= 600): raise ValueError("Užklausų limitas turi būti 1–600 per valandą.")
+        AI_SETTINGS_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        return jsonify(ok=True, ai_settings=cfg)
+    except Exception as e:
+        return jsonify(ok=False, error=str(e)), 400
+
+@app.route("/api/position/edit", methods=["POST"])
+def edit_position():
+    con = None
+    try:
+        data = request.get_json(silent=True) or {}
+        symbol = str(data.get("symbol", "")).upper()
+        pct, lev = float(data.get("margin_pct")), float(data.get("leverage"))
+        if symbol not in ALLOWED_SYMBOLS: raise ValueError("Neteisinga prekybos pora.")
+        if not (1 <= pct <= 100): raise ValueError("Margin turi būti 1–100 % bendro virtualaus kapitalo.")
+        if not (1 <= lev <= 10): raise ValueError("Svertas turi būti 1×–10×.")
+        con = dbconn()
+        ensure_shared_portfolio(con)
+        con.execute("BEGIN IMMEDIATE")
+        p = con.execute("SELECT cash,starting_capital FROM portfolio WHERE id=1").fetchone()
+        pos = con.execute("SELECT qty,entry,margin,leverage,entry_fee FROM state WHERE symbol=?", (symbol,)).fetchone()
+        if not p or not pos or float(pos["qty"] or 0) <= 0: raise ValueError("Aktyvus sandoris nerastas.")
+        new_margin = float(p["starting_capital"]) * pct / 100
+        if new_margin < 2: raise ValueError("Margin suma turi būti bent 2 USDT.")
+        entry = float(pos["entry"])
+        notional = new_margin * lev
+        new_qty = notional / entry
+        new_fee = notional * float(os.getenv("BYBIT_TAKER_FEE_RATE", "0.00055"))
+        old_margin, old_fee = float(pos["margin"] or 0), float(pos["entry_fee"] or 0)
+        wallet_after = float(p["cash"]) + old_margin + old_fee - new_margin - new_fee
+        if wallet_after < -1e-8: raise ValueError(f"Nepakanka laisvo kapitalo. Trūksta {abs(wallet_after):.2f} USDT.")
+        con.execute("UPDATE portfolio SET cash=? WHERE id=1", (max(0, wallet_after),))
+        con.execute("UPDATE state SET qty=?,margin=?,leverage=?,entry_fee=? WHERE symbol=?",
+                    (new_qty,new_margin,lev,new_fee,symbol))
+        con.commit()
+        return jsonify(ok=True, symbol=symbol, margin=new_margin, margin_pct=pct, leverage=lev,
+                       notional=notional, quantity=new_qty)
+    except Exception as ex:
+        if con:
+            con.rollback()
+        return jsonify(ok=False,error=str(ex)),400
+    finally:
+        if con: con.close()
+
+@app.route("/api/position/close", methods=["POST"])
+def request_position_close():
+    con = None
+    try:
+        data = request.get_json(silent=True) or {}
+        symbol = str(data.get("symbol", "")).upper()
+        if symbol not in ALLOWED_SYMBOLS:
+            raise ValueError("Neteisinga prekybos pora.")
+        if not bot_status():
+            return jsonify(ok=False, error="Pirmiausia paleisk PAPER botą, kad jis galėtų saugiai įvykdyti uždarymą."), 409
+        con = dbconn()
+        ensure_shared_portfolio(con)
+        con.execute("""CREATE TABLE IF NOT EXISTS manual_close_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'PENDING',
+            result TEXT
+        )""")
+        pos = con.execute("SELECT qty FROM state WHERE symbol=?", (symbol,)).fetchone()
+        if not pos or float(pos["qty"] or 0) <= 0:
+            raise ValueError("Aktyvi PAPER pozicija nerasta.")
+        pending = con.execute(
+            "SELECT id FROM manual_close_requests WHERE symbol=? AND status='PENDING' ORDER BY id LIMIT 1",
+            (symbol,)
+        ).fetchone()
+        if pending:
+            return jsonify(ok=True, queued=True, request_id=pending["id"], message="Uždarymo prašymas jau laukia."), 200
+        cur = con.execute(
+            "INSERT INTO manual_close_requests(created_at,symbol,status,result) VALUES(?,?, 'PENDING', NULL)",
+            (datetime.now(timezone.utc).isoformat(), symbol)
+        )
+        con.commit()
+        log(f"Manual PAPER close queued: {symbol} (request #{cur.lastrowid}).")
+        return jsonify(ok=True, queued=True, request_id=cur.lastrowid,
+                       message=f"{symbol}: PAPER uždarymo prašymas įtrauktas. Botas uždarys per artimiausią skenavimo ciklą."), 202
+    except Exception as ex:
+        if con:
+            con.rollback()
+        return jsonify(ok=False, error=str(ex)), 400
+    finally:
+        if con:
+            con.close()
+
+@app.route("/api/start", methods=["POST"])
+def start():
+    global bot_proc
+    with bot_lock:
+        PAUSE_FILE.write_text("paused by dashboard stop button\\n") if PAUSE_FILE.exists() else None
+        if bot_status():
+            try: PAUSE_FILE.unlink()
+            except FileNotFoundError: pass
+            return jsonify(ok=True, running=True, message="Trading resumed; open-position management remains active")
+        try: PAUSE_FILE.unlink()
+        except FileNotFoundError: pass
+        env = os.environ.copy()
+        env["TRADING_PAUSE_FILE"] = str(PAUSE_FILE)
+        env["DB_PATH"] = str(DB_PATH)
+        env["SYMBOLS"] = ",".join(get_selected_symbols())
+        env["TOP_LIQUID_SYMBOLS"] = "20"
+        cfg = get_paper_settings()
+        env["START_BALANCE"] = str(cfg["starting_capital"])
+        env["TRADE_MARGIN_PCT"] = str(cfg["trade_margin_pct"])
+        env["LEVERAGE"] = str(cfg["leverage"])
+        ai_cfg = get_ai_settings()
+        env["AI_ENABLED"] = "1" if ai_cfg["enabled"] else "0"
+        env["MAX_DAILY_API_SPEND_USD"] = str(ai_cfg["daily_budget_usd"])
+        env["MAX_API_SPEND_USD"] = str(ai_cfg["lifetime_budget_usd"])
+        env["MAX_OUTPUT_TOKENS"] = str(ai_cfg["max_output_tokens"])
+        env["MAX_API_CALLS_PER_HOUR"] = str(ai_cfg["max_calls_per_hour"])
+        env["AI_MANAGE_OPEN_POSITIONS"] = "1" if ai_cfg["manage_open_positions"] else "0"
+        try:
+            bot_proc = subprocess.Popen([sys.executable,"-u",str(BOT_FILE)], cwd=ROOT, env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            threading.Thread(target=read_bot_output,args=(bot_proc,),daemon=True).start()
+            log("Dashboard: paper bot started.")
+            return jsonify(ok=True,running=True)
+        except Exception as e:
+            log(f"ERROR starting bot: {e}")
+            return jsonify(ok=False,error=str(e)),500
+
+@app.route("/api/stop", methods=["POST"])
+def stop():
+    global bot_proc
+    with bot_lock:
+        PAUSE_FILE.write_text("paused by dashboard stop button\\n")
+        log("Dashboard: trading paused; open-position SL/TP management continues.")
+    return jsonify(ok=True,running=bot_status(),trading_paused=True)
+
+PAGE = r"""
+<!doctype html><html lang="lt"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Crypto Trading Bot • PAPER</title>
+<script src="https://unpkg.com/lightweight-charts@4.2.2/dist/lightweight-charts.standalone.production.js"></script>
+<style>
+:root{--bg:#080e18;--panel:#101a29;--panel2:#142236;--line:#25364d;--text:#eaf1fa;--muted:#8da2bd;--blue:#398bff;--green:#00d68f;--red:#ff5d73;--amber:#f5bd4f}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 60% -20%,#172b48 0,#080e18 55%);color:var(--text);font:14px Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
+button{border:1px solid var(--line);border-radius:10px;padding:10px 15px;background:#17263a;color:var(--text);font-weight:650;cursor:pointer}button:hover{filter:brightness(1.18)}button.primary{background:linear-gradient(135deg,#1674ee,#315bdb);border-color:#397fff}button.stop{background:#632337;border-color:#a63852}.shell{display:grid;grid-template-columns:220px 1fr;min-height:100vh}.side{background:#0b1422;border-right:1px solid var(--line);padding:24px 16px;display:flex;flex-direction:column}.brand{font-size:19px;font-weight:800;letter-spacing:-.5px;margin:0 0 8px}.subbrand{color:var(--muted);font-size:12px;margin-bottom:26px}.badge{display:inline-flex;align-items:center;gap:8px;color:var(--green);background:#063b2d;border:1px solid #087c5b;padding:9px 12px;border-radius:20px;font-size:11px;font-weight:800;letter-spacing:.7px;margin-bottom:24px}.nav{color:#c4d2e3;padding:11px;border-radius:9px;margin:3px 0;cursor:pointer}.nav.active{background:#173b67;color:#fff;border-left:3px solid #39a5ff}.side-controls{display:flex;flex-direction:column;gap:8px;margin-top:auto;padding-top:18px}.side-controls .status{display:block;text-align:center;padding:8px 7px}.side-controls button{width:100%;padding:10px 8px;font-size:12px}.sidefoot{margin-top:12px;color:var(--muted);font-size:12px;line-height:1.8}.main{padding:8px 16px 14px;min-width:0}.top{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:18px}.title{font-size:25px;font-weight:800;letter-spacing:-.8px}.subtitle{color:var(--muted);margin-top:4px}.actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.status{color:var(--green);font-weight:750;padding:9px 12px;border-radius:20px;background:#063b2d;border:1px solid #087c5b}.status.off{color:var(--red);background:#3c1722;border-color:#7b293c}.grid6{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:12px;margin-bottom:16px}.card{background:linear-gradient(145deg,rgba(20,34,54,.96),rgba(13,22,36,.98));border:1px solid var(--line);border-radius:15px;box-shadow:0 12px 30px #0002;min-width:0}.metric{padding:11px 13px}.metric .label{font-size:11px;color:var(--muted);margin-bottom:6px}.metric .value{font-size:20px;font-weight:800;letter-spacing:-.6px;white-space:nowrap}.green{color:var(--green)}.red{color:var(--red)}.blue{color:#66adff}.muted{color:var(--muted)}.layout{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(390px,1fr);gap:14px}.chartcard{padding:14px}.cardhead{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}.cardtitle{font-weight:750;font-size:15px}.tabs{display:flex;gap:5px}.tabs button{padding:7px 11px;font-size:12px}.tabs button.selected{background:#176ee7;border-color:#398bff}.chartinfo{color:var(--muted);font-size:12px;margin:6px 0 8px}.chart{height:270px;width:100%}.rightcol{display:grid;grid-template-rows:auto auto;gap:14px}.empty{height:115px;display:grid;place-items:center;color:var(--muted);text-align:center}.capitalchart{height:145px}.tablecard{margin-top:10px;padding:11px}.tablewrap{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap}th{text-align:left;color:var(--muted);font-size:11px;font-weight:700;padding:11px 9px;border-bottom:1px solid var(--line)}td{padding:11px 9px;border-bottom:1px solid #1e2d40;font-size:12px;white-space:normal;vertical-align:top} td.reason{min-width:320px;max-width:560px;line-height:1.5;overflow-wrap:anywhere}tr:last-child td{border-bottom:0}.pill{display:inline-block;padding:4px 8px;border-radius:6px;font-weight:800;font-size:10px}.pill.HOLD{background:#493718;color:#ffd36b}.pill.UPDATE{background:#173c60;color:#8dc8ff;border:1px solid #3177aa}.pill.BUY{background:#064c38;color:#5df0b8}.pill.SELL{background:#51202d;color:#ff8796}.source-pill{display:inline-block;padding:4px 8px;border-radius:6px;font-size:10px;font-weight:850;letter-spacing:.35px}.source-pill.local{background:#073e2d;color:#5df0b8;border:1px solid #087c5b}.source-pill.position{background:#173c60;color:#8dc8ff;border:1px solid #3177aa}.source-pill.ai{background:#4b3b0d;color:#ffdc70;border:1px solid #98731a}.bottom{display:grid;grid-template-columns:1fr 280px;gap:14px}.logbox{height:115px;overflow:auto;background:#080e18;border:1px solid var(--line);border-radius:10px;padding:10px;font:11px/1.6 ui-monospace,monospace;color:#9eb3cb}.logline.error{color:#ff8291}.footnote{color:#627994;font-size:11px;margin-top:8px}.page{display:none}.page.active{display:block}.compact-table td{padding:8px 8px;font-size:11px}.reason-cell{white-space:normal;min-width:420px;max-width:760px;line-height:1.65;overflow-wrap:anywhere}.analysis-head{margin-bottom:12px}.analysis-note{color:var(--muted);font-size:12px;margin-top:4px}.market-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}.market-option{display:flex;align-items:center;gap:12px;padding:13px;border:1px solid var(--line);border-radius:11px;background:#0d1929}.market-option input{width:18px;height:18px;accent-color:var(--blue)}.market-option input.ai-input{display:block;width:100%;height:auto;min-width:0;box-sizing:border-box;margin-top:7px;padding:10px;border-radius:8px;background:#081321;border:1px solid var(--line);color:var(--text);font-size:14px}.market-option strong{display:block}.market-option small{color:var(--muted)}.market-option .ticker{margin-left:auto;color:#8fbfff;font-weight:800}
+@media(max-width:1150px){.grid6{grid-template-columns:repeat(4,1fr)}.layout{grid-template-columns:1fr}.rightcol{grid-template-columns:1fr 1fr;grid-template-rows:auto}.bottom{grid-template-columns:1fr}}@media(max-width:760px){.shell{grid-template-columns:1fr}.side{display:none}.main{padding:14px}.top{align-items:flex-start;flex-direction:column}.grid6{grid-template-columns:repeat(2,1fr)}.rightcol{grid-template-columns:1fr}.title{font-size:21px}}
+
+#positions td{white-space:nowrap}.click-row{cursor:pointer}.click-row:hover{background:#1b304a}
+.click-hint{font-size:11px;color:var(--muted);margin-left:8px}
+#positions-card .tablewrap{overflow-x:auto}
+#positions-card table{width:100%;border-collapse:collapse;min-width:690px}
+#positions-card th{font-size:9px;letter-spacing:.04em;text-transform:uppercase;padding:7px 7px;color:#91a5bd;white-space:nowrap}
+#positions-card td{font-size:10px;padding:8px 7px;border-top:1px solid rgba(135,160,190,.12);white-space:nowrap}
+#positions-card .cardhead{padding-bottom:7px}
+#positions-card .lev-badge{display:inline-block;padding:2px 6px;border-radius:4px;background:#203d5d;color:#9bcaff;font-weight:800;font-size:10px}
+#positions-card .green,#positions-card .red{font-weight:800}
+#positions-card .click-row:hover{background:#1b304a}
+@media(max-width:760px){ #positions-card .click-hint{display:none}}
+.chart-legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:var(--muted);margin:5px 0 0}
+.chart-legend b{font-weight:750}
+.chart-wrap{position:relative}
+.chart-position-overlay{position:absolute;z-index:5;top:10px;left:10px;max-width:calc(100% - 20px);background:rgba(7,15,27,.94);border:1px solid #38516f;border-radius:9px;padding:8px 11px;font-size:11px;line-height:1.55;box-shadow:0 5px 18px #0006;pointer-events:none}
+.chart-position-overlay .pos-title{font-weight:850;font-size:12px;color:#eaf1fa;margin-bottom:2px}
+.chart-position-overlay .pos-pnl{font-weight:900;font-size:15px}
+.chart-position-overlay .pos-meta{color:#a9bad0}
+.chart-position-overlay.empty{display:none}
+
+/* V5.8.8 Grafana-like movable and resizable dashboard panels */
+.dashboard-grid{
+ display:grid;grid-template-columns:repeat(12,minmax(0,1fr));
+ grid-auto-rows:minmax(210px,auto);grid-auto-flow:row dense;gap:12px;
+ align-items:stretch;margin-bottom:12px;
+}
+.dash-panel{
+ grid-column:span var(--span,4);grid-row:span var(--rows,1);
+ min-width:0;min-height:210px;position:relative;overflow:hidden;
+}
+.dash-panel .cardhead{cursor:default;min-height:42px;gap:8px}
+.dash-panel .panel-grip{
+ margin-left:auto;flex:0 0 auto;padding:3px 8px;min-width:30px;
+ color:var(--muted);background:#17263a;border:1px solid var(--line);
+ cursor:grab;touch-action:none;font-size:17px;line-height:1.2;
+}
+.dash-panel .panel-grip:active{cursor:grabbing}
+.dash-panel .resize-grip{
+ position:absolute;right:3px;bottom:3px;width:18px;height:18px;
+ cursor:nwse-resize;touch-action:none;z-index:8;
+ border-right:3px solid #6f91bd;border-bottom:3px solid #6f91bd;
+ opacity:.7;
+}
+.dash-panel .resize-grip:hover{opacity:1}
+.dash-panel.dragging{opacity:.55;outline:2px dashed var(--blue)}
+.dash-panel.drop-target{outline:2px solid var(--blue)}
+.dashboard-grid .chart{height:calc(100% - 85px);min-height:230px}
+.dashboard-grid .chart-wrap{min-height:230px}
+.dashboard-grid #positions-card .tablewrap{max-height:calc(100% - 110px);overflow:auto;overscroll-behavior:contain}
+.dashboard-grid #positions-card table{min-width:1050px}
+.dashboard-grid #positions-card thead th{position:sticky;top:0;z-index:3;background:#142236}
+.dashboard-grid .compact-table{min-width:370px}
+.dashboard-grid [data-panel="ai"] .tablewrap{max-height:calc(100% - 58px);overflow:auto}
+.dashboard-grid #stats{max-height:calc(100% - 55px);overflow:auto}
+.dashboard-grid .capitalchart{height:calc(100% - 55px);min-height:170px}
+@media(max-width:900px){.dashboard-grid{grid-template-columns:repeat(6,minmax(0,1fr))}.dash-panel{grid-column:span min(var(--span,3),6)}}
+@media(max-width:600px){.dashboard-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.dash-panel{grid-column:span 2!important;grid-row:span 1!important}}
+
+/* V5.8.10: resize from left/right sides and bottom edge */
+.dash-panel .resize-x-grip{position:absolute;top:48px;bottom:20px;width:10px;cursor:ew-resize;touch-action:none;z-index:9;background:transparent}
+.dash-panel .resize-x-grip.right{right:0}.dash-panel .resize-x-grip.left{left:0}
+.dash-panel .resize-x-grip:after{content:"";position:absolute;top:calc(50% - 25px);height:50px;width:3px;border-radius:4px;background:#6f91bd;opacity:.65}
+.dash-panel .resize-x-grip.right:after{right:2px}.dash-panel .resize-x-grip.left:after{left:2px}
+.dash-panel .resize-x-grip:hover:after{opacity:1;background:var(--blue);width:4px}
+.dash-panel .resize-y-grip{position:absolute;left:20px;right:20px;bottom:0;height:14px;cursor:ns-resize;touch-action:none;z-index:9;background:transparent}
+.dash-panel .resize-y-grip:after{content:"";position:absolute;left:calc(50% - 30px);bottom:3px;width:60px;height:4px;border-radius:4px;background:#6f91bd;opacity:.7}
+.dash-panel .resize-y-grip:hover:after{opacity:1;background:var(--blue);height:4px}
+
+/* V5.8.11: reliable panel sizing controls and visible edge handles */
+.dash-panel .resize-x-grip{width:16px!important;top:44px!important;bottom:18px!important;z-index:20!important}
+.dash-panel .resize-x-grip:after{width:4px!important;opacity:.9!important;background:#8db8ef!important}
+.dash-panel .resize-y-grip{height:16px!important;z-index:20!important;left:18px!important;right:18px!important}
+.dash-panel .resize-y-grip:after{height:4px!important;opacity:.9!important;background:#8db8ef!important}
+.panel-size-tools{display:flex;align-items:center;gap:3px;margin-left:auto;flex:0 0 auto}
+.panel-size-tools button{padding:2px 7px;min-width:24px;height:24px;font-size:12px;line-height:1;border-radius:6px}
+.panel-size-tools button:hover{border-color:var(--blue);color:#fff}
+.dash-panel .panel-grip{margin-left:4px!important}
+.dash-panel{min-width:0!important}
+.dashboard-grid [data-panel="equity"],.dashboard-grid [data-panel="stats"]{min-width:0!important}
+
+/* V5.8.13: fully free Grafana-like grid; no panel is locked to a region */
+.dashboard-grid{
+ display:grid;
+ grid-template-columns:repeat(12,minmax(0,1fr));
+ grid-auto-rows:minmax(150px, min-content);
+ grid-auto-flow:row dense;
+ gap:12px;
+ align-items:stretch;
+ margin-bottom:12px;
+}
+.dashboard-grid>.dash-panel{
+ grid-column:span var(--span,4);
+ grid-row:span var(--rows,1);
+ min-width:0!important;
+ min-height:150px;
+ height:auto;
+}
+.dashboard-grid .chart{height:calc(100% - 85px);min-height:180px}
+.dashboard-grid .chart-wrap{min-height:180px}
+.dashboard-grid #positions-card .tablewrap{max-height:calc(100% - 110px);overflow:auto;overscroll-behavior:contain}
+.dashboard-grid #positions-card table{min-width:1050px}
+.dashboard-grid .compact-table{min-width:370px}
+.dashboard-grid [data-panel="ai"] .tablewrap{max-height:calc(100% - 58px);overflow:auto}
+.dashboard-grid #stats{max-height:calc(100% - 55px);overflow:auto}
+.dashboard-grid .capitalchart{height:calc(100% - 55px);min-height:130px}
+.dashboard-grid .panel-size-tools button{display:inline-flex!important}
+@media(max-width:900px){
+ .dashboard-grid{grid-template-columns:repeat(6,minmax(0,1fr))}
+ .dashboard-grid>.dash-panel{grid-column:span min(var(--span,3),6)}
+}
+@media(max-width:600px){
+ .dashboard-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .dashboard-grid>.dash-panel{grid-column:span 2!important;grid-row:span 1!important}
+}
+
+/* V5.8.17: active position direction colors */
+#positions-card .direction-long{color:#00d68f!important;font-weight:900}
+#positions-card .direction-short{color:#ff5d73!important;font-weight:900}
+
+.build-version{
+ display:inline-flex;align-items:center;gap:5px;margin:9px 0 12px;
+ padding:5px 9px;border:1px solid rgba(95,160,235,.42);
+ border-radius:7px;background:rgba(48,112,190,.16);
+ color:#9bc8ff;font-size:11px;font-weight:900;letter-spacing:.65px;
+}
+
+/* V5.8.40: true bidirectional resizing; compact content follows panel size */
+.dashboard-grid{
+  grid-auto-rows:12px!important;
+  grid-auto-flow:row dense;
+  align-content:start;
+}
+.dashboard-grid>.dash-panel{
+  min-width:0!important;
+  min-height:0!important;
+  height:100%!important;
+  overflow:hidden!important;
+  container-type:inline-size;
+  display:flex;
+  flex-direction:column;
+}
+.dashboard-grid .dash-panel .cardhead{flex:0 0 auto;min-width:0}
+.dashboard-grid .dash-panel .tablewrap,
+.dashboard-grid .dash-panel #stats,
+.dashboard-grid .dash-panel .capitalchart,
+.dashboard-grid .dash-panel .chart-wrap{
+  min-height:0!important;
+  min-width:0!important;
+  flex:1 1 auto;
+  overflow:auto;
+}
+.dashboard-grid .dash-panel .chart{min-height:70px!important;height:100%!important}
+.dashboard-grid .dash-panel .chart-wrap{min-height:70px!important}
+.dashboard-grid .dash-panel .capitalchart{min-height:70px!important}
+.dashboard-grid .dash-panel #positions-card table,
+.dashboard-grid .dash-panel .compact-table{
+  min-width:0!important;
+  width:100%;
+  table-layout:auto;
+}
+.dashboard-grid .dash-panel th,
+.dashboard-grid .dash-panel td{
+  padding:clamp(3px, .7cqw, 8px)!important;
+  font-size:clamp(9px, 1.15cqw, 12px)!important;
+  overflow-wrap:anywhere;
+}
+.dashboard-grid .dash-panel .cardtitle{font-size:clamp(10px,1.35cqw,14px)!important}
+.dashboard-grid .dash-panel #stats{font-size:clamp(9px,1.2cqw,13px)!important;line-height:1.55!important}
+.dashboard-grid .dash-panel .resize-y-grip{height:18px!important;cursor:ns-resize!important}
+.dashboard-grid .dash-panel .resize-x-grip{width:18px!important;cursor:ew-resize!important}
+.dashboard-grid .dash-panel .resize-grip{width:20px!important;height:20px!important;cursor:nwse-resize!important}
+@media(max-width:900px){
+ .dashboard-grid{grid-auto-rows:12px!important}
+ .dashboard-grid>.dash-panel{grid-column:span min(var(--span,3),6)}
+}
+@media(max-width:600px){
+ .dashboard-grid>.dash-panel{grid-column:span 2!important;grid-row:span 12!important}
+}
+
+/* V5.8.43: scrollable equity curve; keep typography readable; resize layout/visuals, never scale text */
+.dashboard-grid>.dash-panel{
+  container-type:normal!important;
+  min-width:0!important;
+  min-height:0!important;
+  overflow:hidden!important;
+}
+.dashboard-grid .dash-panel th,
+.dashboard-grid .dash-panel td{
+  font-size:12px!important;
+  padding:7px 8px!important;
+  line-height:1.35!important;
+  overflow-wrap:normal!important;
+}
+.dashboard-grid .dash-panel th{font-size:11px!important}
+.dashboard-grid .dash-panel .compact-table td{font-size:11px!important}
+.dashboard-grid .dash-panel .cardtitle{font-size:14px!important}
+.dashboard-grid .dash-panel #stats{
+  font-size:13px!important;
+  line-height:1.6!important;
+  overflow:auto!important;
+}
+.dashboard-grid .dash-panel .chart-wrap,
+.dashboard-grid .dash-panel .chart,
+.dashboard-grid .dash-panel .capitalchart{
+  min-width:0!important;
+}
+.dashboard-grid .dash-panel .tablewrap{
+  min-width:0!important;
+  overflow:auto!important;
+}
+.dashboard-grid .dash-panel table{
+  width:max-content!important;
+  min-width:100%!important;
+}
+.dashboard-grid #positions-card table{min-width:690px!important}
+.dashboard-grid [data-panel="ai"] .compact-table{min-width:560px!important}
+.dashboard-grid .dash-panel .cardhead{flex-shrink:0}
+.history-wrap{max-height:calc(100vh - 245px);border-radius:8px}
+.history-table{border-collapse:separate!important;border-spacing:0!important;min-width:1180px!important;width:100%!important}
+.history-table th{position:sticky;top:0;z-index:3;background:#101c2c!important;white-space:nowrap;font-size:10px!important;letter-spacing:.035em;text-transform:uppercase}
+.history-table td{white-space:nowrap;font-size:11px!important;padding:7px 9px!important;vertical-align:middle}
+.history-table tr:hover td{background:rgba(65,130,190,.08)}
+.history-table .sub{display:block;color:#8195ad;font-size:9px;line-height:1.35;margin-top:2px}
+.history-table .mainval{font-weight:650;color:#dce7f5}
+.history-table .positive{color:#18c99a!important}
+.history-table .negative{color:#f06b83!important}
+.history-table .side-long{color:#19c99a;font-weight:700}
+.history-table .side-short{color:#f0a15e;font-weight:700}
+.history-table .status-open{color:#42a5ff;font-weight:700}
+.history-table .status-closed{color:#95a6bb;font-weight:700}
+.history-table .reason-tag{display:inline-block;max-width:155px;overflow:hidden;text-overflow:ellipsis;vertical-align:bottom;color:#aabbd0}
+.history-table .risk-cell{line-height:1.5}
+.history-table .risk-line{display:flex;align-items:baseline;gap:5px;white-space:nowrap;line-height:1.45}
+.history-table .risk-line .positive,.history-table .risk-line .negative{font-weight:650}
+
+
+.trade-drawer-backdrop{position:fixed;inset:0;background:rgba(2,8,18,.58);z-index:90;opacity:0;pointer-events:none;transition:opacity .2s}
+.trade-drawer{position:fixed;z-index:91;right:0;top:0;height:100vh;width:min(650px,94vw);background:#0d1929;border-left:1px solid #263b55;box-shadow:-18px 0 55px #0008;transform:translateX(102%);transition:transform .24s;overflow:auto;padding:18px 20px 30px;color:#dce7f5}
+.trade-drawer.open{transform:translateX(0)}.trade-drawer-backdrop.open{opacity:1;pointer-events:auto}
+.trade-drawer-head{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #26384d;padding-bottom:13px;margin-bottom:14px}
+.td-close{background:#1b2b40;color:#dce7f5;border:1px solid #344a63;border-radius:8px;padding:8px 11px;cursor:pointer}
+.td-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:16px}
+.td-stat{background:#132238;border:1px solid #243b55;border-radius:9px;padding:10px}.td-stat small{display:block;color:#8298b2;font-size:10px;text-transform:uppercase}.td-stat b{display:block;margin-top:4px;font-size:14px}
+.td-section{background:#101e30;border:1px solid #253a54;border-radius:10px;padding:13px;margin:12px 0}
+.td-section-title{font-size:10px;font-weight:800;letter-spacing:.08em;color:#9eb2ca;margin-bottom:12px}
+.td-chart{height:300px;min-height:260px;position:relative;overflow:hidden}.td-chart svg{width:100%;height:100%;display:block}
+.td-legend{display:flex;gap:14px;flex-wrap:wrap;color:#8096b0;font-size:10px;margin-top:8px}
+.td-timeline{display:flex;flex-direction:column;gap:8px}
+.td-event{display:grid;grid-template-columns:105px 1fr;gap:10px;padding:9px 10px;border-left:2px solid #315577;background:#132238;border-radius:0 7px 7px 0}
+.td-event time{font-size:10px;color:#7f98b4}.td-event b{font-size:11px;color:#dce7f5}.td-event p{font-size:11px;color:#9eb0c5;margin:4px 0 0;line-height:1.45;white-space:normal}
+.td-metrics{font-size:10px;color:#8da4be;margin-top:5px;line-height:1.5}
+.click-row{cursor:pointer}.click-row:hover td{filter:brightness(1.16)}
+@media(max-width:600px){.trade-drawer{width:100vw;padding:13px}.td-summary{grid-template-columns:repeat(2,minmax(0,1fr))}.td-event{grid-template-columns:78px 1fr}}
+</style></head><body><div class="shell">
+<aside class="side"><div class="brand">◈ BYBIT FUTURES<br>Trading Bot</div><div class="subbrand">ALL USDT PERPETUALS • PAPER</div><div class="build-version" title="Aktyviai paleista dashboard versija">BUILD&nbsp; V5.8.65</div><div class="badge">◉ PAPER MODE</div><div class="nav active" data-page="dashboardView">▦ &nbsp; Dashboard</div><div class="nav" data-page="marketsView">◈ &nbsp; Crypto pasirinkimas</div><div class="nav" data-page="analysisView">⌁ &nbsp; AI analizė</div><div class="nav" data-page="aiSettingsView">⚙ &nbsp; AI nustatymai</div><div class="nav" data-page="tradesView">⇄ &nbsp; Sandorių istorija</div><div class="nav" data-page="logsView">▤ &nbsp; Žurnalas</div><div class="side-controls"><div id="status" class="status off">● STOPPED</div><button class="primary" id="start">▶ Paleisti botą</button><button class="stop" id="stop">■ Sustabdyti botą</button></div><div class="sidefoot">● <span id="sideStatus">Botas sustabdytas</span><br>PAPER leveraged simulation • LONG + SHORT • 15m / 1h / 4h / 1D</div></aside>
+<main class="main">
+<div id="dashboardView" class="page active">
+<section class="grid6">
+<div class="card metric"><div class="label">Virtualus kapitalas</div><div class="value" id="capital">200.00 <small>USDT</small></div></div>
+<div class="card metric"><div class="label">Rezervuota marža</div><div class="value blue" id="reservedMargin">0.00 <small>USDT</small></div></div>
+<div class="card metric"><div class="label">Bendras P/L</div><div class="value green" id="totalPnl" style="color:#00d68f">+0.00</div></div>
+<div class="card metric"><div class="label">Realizuotas P/L</div><div class="value green" id="realized" style="color:#00d68f">+0.00</div></div>
+<div class="card metric"><div class="label" title="Boto API sąnaudų įvertis pagal faktinį OpenAI atsakymo tokenų naudojimą ir modelio tarifus. Tai nėra viso OpenAI projekto sąskaita.">Boto API (įvertis)</div><div class="value blue" id="apiCost">$0.0000</div></div>
+<div class="card metric"><div class="label">Win rate</div><div class="value" id="winRate">0%</div></div>
+<div class="card metric"><div class="label">Uždaryti sandoriai</div><div class="value" id="tradeCount">0</div></div>
+</section>
+<section class="dashboard-grid" id="dashboardGrid">
+<div class="card chartcard dash-panel" data-panel="market" style="--span:7;--rows:13"><div class="cardhead"><div class="cardtitle">▥ Rinkos grafikas</div><div class="tabs"><select id="chartSymbolSelect" aria-label="Pasirinkti grafiko valiutą" title="Pasirink grafiko valiutą iš sąrašo" style="width:210px;max-width:250px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:#0d1929;color:var(--text);font-weight:750"><option value="">Įkeliamos rinkos…</option></select><button class="selected" data-interval="15m">15m</button><button data-interval="1h">1h</button><button data-interval="4h">4h</button><button data-interval="1d">1d</button></div><button class="panel-grip" title="Tempti skydelį">⠿</button></div><div class="chartinfo" id="marketInfo">Gaunami Bybit Futures duomenys…</div><div class="chart-wrap"><div id="marketChart" class="chart"></div><div id="chartPositionOverlay" class="chart-position-overlay empty"></div></div><div id="tradeLineLegend" class="chart-legend"></div><div class="resize-y-grip" title="Tempti apatinį kraštą – keisti aukštį"></div><div class="resize-grip" title="Keisti plotį ir aukštį"></div></div>
+<div class="card chartcard dash-panel" id="positions-card" data-panel="positions" style="--span:5;--rows:13"><div class="cardhead"><div class="cardtitle">▣ Aktyvūs sandoriai <span class="click-hint">· pasirink poziciją grafiko lygiams</span></div><span class="green" id="unrealized">+0.00 USDT</span><button class="panel-grip" title="Tempti skydelį">⠿</button></div><div class="tablewrap active-trades-scroll"><table><thead><tr><th>Veiksmas</th><th>Valiuta</th><th>Margin</th><th>Kapitalas</th><th>Grynasis P/L</th><th>P/L %</th><th>Kryptis</th><th>Dydis</th><th>Entry</th><th>Svertas</th><th>Bruto P/L</th><th>Mokesčiai (Bybit taker)</th><th>SL</th><th>TP</th></tr></thead><tbody id="positions"></tbody></table></div><div class="analysis-note">Komisiniai skaičiuojami pagal Bybit VIP 0 USDT Perpetual Taker tarifą: 0,055% atidarant ir 0,055% uždarant. Simuliuojami rinkos pavedimai.</div><div class="empty" id="noPositions">Nėra atidarytų pozicijų</div><div class="resize-y-grip" title="Tempti apatinį kraštą – keisti aukštį"></div><div class="resize-grip" title="Keisti plotį ir aukštį"></div></div>
+<div class="card tablecard dash-panel" data-panel="ai" style="--span:6;--rows:13"><div class="cardhead"><div class="cardtitle">◷ Paskutiniai AI signalai</div><span class="muted" id="decisionCount">0 įrašų</span><button class="panel-grip" title="Tempti skydelį">⠿</button></div><div class="tablewrap"><table class="compact-table"><thead><tr><th>Laikas</th><th>Rinka</th><th>Šaltinis</th><th>Signalas</th><th>Pasitikėjimas</th><th>Kaina</th><th>Būsena</th></tr></thead><tbody id="decisions"></tbody></table></div><div class="resize-y-grip" title="Tempti apatinį kraštą – keisti aukštį"></div><div class="resize-grip" title="Keisti plotį ir aukštį"></div></div>
+
+<div class="card tablecard dash-panel" data-panel="stats" style="--span:12;--rows:7"><div class="cardhead"><div class="cardtitle">▥ Statistika</div><button class="panel-grip" title="Tempti skydelį">⠿</button></div><div id="stats" class="muted" style="line-height:2.0">Laukiama duomenų…</div><div class="resize-y-grip" title="Tempti apatinį kraštą – keisti aukštį"></div><div class="resize-grip" title="Keisti plotį ir aukštį"></div></div>
+<div class="card chartcard dash-panel" data-panel="equity" style="--span:12;--rows:7"><div class="cardhead"><div class="cardtitle">⌁ Kapitalo kreivė</div><span class="muted">Realizuoti sandoriai + dabartinė equity</span><button class="panel-grip" title="Tempti skydelį">⠿</button></div><div id="equityChart" class="capitalchart"></div><div class="resize-y-grip" title="Tempti apatinį kraštą – keisti aukštį"></div><div class="resize-grip" title="Keisti plotį ir aukštį"></div></div>
+</section>
+<div class="footnote">Duomenų bazė: <span id="dbpath">—</span> · Rinkos kainos: Bybit public API · Tik paper trading · apytikslė isolated simuliacija</div>
+</div>
+
+<section id="marketsView" class="page">
+<div class="card tablecard" style="margin-bottom:12px">
+ <div class="cardhead"><div><div class="cardtitle">⚙ PAPER sąskaitos nustatymai</div>
+ <div class="analysis-note">Bendras portfelis visoms pasirinktoms kriptovaliutoms. Keisk tik sustabdęs botą.</div></div></div>
+ <div class="market-grid" style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr))">
+  <label class="market-option" style="display:block"><small>Virtualus kapitalas (USDT)</small><input id="cfgCapital" type="number" min="50" max="100000" step="10" value="200" style="display:block;width:100%;margin-top:7px;padding:10px;border-radius:8px;background:#081321;border:1px solid var(--line);color:var(--text)"></label>
+  <label class="market-option" style="display:block"><small>Trade margin vienam sandoriui (% kapitalo)</small><input id="cfgMarginPct" type="number" min="1" max="100" step="0.5" value="10" style="display:block;width:100%;margin-top:7px;padding:10px;border-radius:8px;background:#081321;border:1px solid var(--line);color:var(--text)"></label>
+  <label class="market-option" style="display:block"><small>Svertas (1×–10×)</small><select id="cfgLeverage" style="display:block;width:100%;margin-top:7px;padding:10px;border-radius:8px;background:#081321;border:1px solid var(--line);color:var(--text)"><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option><option>7</option><option>10</option></select></label>
+ </div>
+ <div class="analysis-note" id="settingsPreview" style="margin-top:10px">20 USDT margin × 3× = 60 USDT pozicijos vertė.</div>
+ <div class="actions" style="margin-top:12px"><button type="button" class="primary" id="saveSettings">Išsaugoti nustatymus</button><span id="settingsMessage" class="analysis-note" aria-live="polite"></span></div>
+</div>
+
+<div class="card tablecard">
+ <div class="cardhead"><div><div class="cardtitle">◈ Aktyvios prekybos valiutos</div>
+ <div class="analysis-note">Pasirink, kurias poras botas analizuos ir kuriomis galės prekiauti PAPER režimu. Pakeitimus galima išsaugoti tik sustabdžius botą.</div></div>
+ <span class="muted" id="selectedCount">2 pasirinktos</span></div>
+ <div class="actions" style="margin:12px 0 16px">
+  <button type="button" id="selectAllMarkets">Pažymėti visas</button>
+  <button type="button" id="selectDefaultMarkets">Tik BTC + XRP</button>
+  <button type="button" class="primary" id="saveMarkets">Išsaugoti pasirinkimą</button>
+ </div>
+ <div id="marketSelection" class="market-grid"></div>
+ <div id="marketSaveMessage" class="analysis-note" aria-live="polite" style="margin-top:12px"></div>
+ <div class="analysis-note" style="margin-top:12px">Visos pasirinktos poros naudoja vieną bendrą virtualų portfelį. Kapitalas nėra dauginamas iš pasirinktų valiutų skaičiaus.</div>
+</div>
+</section>
+<section id="analysisView" class="page">
+<div class="card tablecard analysis-head"><div class="cardhead"><div><div class="cardtitle">⌁ Pilna AI rinkos analizė</div><div class="analysis-note">Visi GPT sprendimai ir pilni paaiškinimai iš SQLite duomenų bazės.</div></div><span class="muted" id="analysisCount">0 įrašų</span></div>
+<div class="tablewrap"><table><thead><tr><th>Laikas</th><th>Rinka</th><th>Šaltinis</th><th>Sprendimas</th><th>Pasitikėjimas</th><th>Kaina</th><th>Būsena</th><th>Filtras</th><th>Techninė analizė</th><th>Paaiškinimas</th></tr></thead><tbody id="fullDecisions"></tbody></table></div></div>
+</section>
+<section id="aiSettingsView" class="page">
+<div class="card tablecard" style="margin-bottom:12px">
+ <div class="cardhead"><div><div class="cardtitle">⚙ AI analizės nustatymai</div><div class="analysis-note">Nustatymai taikomi kitą kartą paleidus botą. Keitimui pirmiausia sustabdyk botą.</div></div></div>
+ <div class="market-grid" style="grid-template-columns:repeat(auto-fit,minmax(220px,1fr));margin-bottom:12px">
+  <label class="market-option" style="display:block"><small>Prekybos strategijos režimas</small>
+   <select id="tradingMode" class="ai-input" style="width:100%;padding:10px">
+    <option value="LOCAL">LOCAL – tik vietinė strategija</option>
+    <option value="HYBRID">HYBRID – LOCAL signalai + AI atrinktų galimybių patikra</option>
+    <option value="AI">AI – AI analizė + LOCAL filtrai ir rizikos kontrolė</option>
+   </select>
+  </label>
+</div>
+<div class="market-grid" style="grid-template-columns:repeat(auto-fit,minmax(220px,1fr))">
+  <label class="market-option"><input id="aiEnabled" type="checkbox" checked><span><strong>Įjungti OpenAI analizę</strong><small>Jei išjungta, botas naudos tik vietinius filtrus.</small></span></label>
+  <label class="market-option"><input id="aiManagePositions" type="checkbox" checked><span><strong>AI atvirų pozicijų valdymas</strong><small>AI gali siūlyti SL/TP korekcijas ir EXIT.</small></span></label>
+  <label class="market-option" style="display:block"><small>Dienos išlaidų limitas (USD)</small><input id="aiDailyBudget" type="number" min="0" max="3" step="0.05" value="3.00" class="ai-input"></label>
+  <label class="market-option" style="display:block"><small>Viso laikotarpio išlaidų limitas (USD)</small><input id="aiLifetimeBudget" type="number" min="0" max="5" step="0.10" value="4.50" class="ai-input"></label>
+  <label class="market-option" style="display:block"><small>Maks. atsakymo ilgis (tokenai)</small><input id="aiMaxTokens" type="number" min="150" max="2000" step="50" value="650" class="ai-input"></label>
+  <label class="market-option" style="display:block"><small>Maks. AI užklausų per valandą</small><input id="aiCallsHour" type="number" min="1" max="600" step="1" value="30" class="ai-input"></label>
+ </div>
+ <div class="analysis-note" style="margin-top:12px">Saugikliai: 0 USD išlaidų limitas sustabdo naujas AI užklausas. Vietinė SL/TP apsauga veikia nepriklausomai. Jei AI atvirų pozicijų valdymas išjungtas arba biudžetas pasiektas, AI nebevaldo pozicijų.</div>
+ <div class="actions" style="margin-top:12px"><button type="button" class="primary" id="saveAISettings">Išsaugoti AI nustatymus</button><span id="aiSettingsMessage" class="analysis-note" aria-live="polite"></span></div>
+</div>
+<div class="card tablecard"><div class="cardtitle">OpenAI naudojimas</div><div class="analysis-note">Šie skaičiai yra tik šio boto apskaita pagal jo API atsakymų tokenus ir įdiegtą kainų lentelę. Jie nėra tavo visos OpenAI paskyros sąskaita ar oficialūs paskyros limitai. Tikruosius paskyros limitus tikrink OpenAI Platform → Usage / Limits.</div><div id="aiUsageSummary" class="analysis-note" style="margin-top:12px">Laukiama duomenų…</div><div id="aiBudgetStatus" class="analysis-note" style="margin-top:8px"></div></div>
+</section>
+<section id="tradesView" class="page">
+<div class="card tablecard"><div class="cardhead"><div class="cardtitle">⇄ Sandorių istorija <span class="click-hint">· paspausk sandorį, kad matytum įėjimą/išėjimą grafike</span></div><span class="muted" id="tradeHistoryCount">0 sandorių</span></div>
+<div class="tablewrap history-wrap"><table class="history-table"><thead><tr><th>Būsena / trukmė</th><th>Rinka</th><th>Įėjimas</th><th>Mark / Exit</th><th>Qty · svertas · marža</th><th>Grynasis P/L</th><th>Rezultatas R</th><th>SL / TP</th><th>Trailing</th><th>Laikas</th><th>Priežastis</th></tr></thead><tbody id="tradeHistory"></tbody></table></div></div>
+</section>
+<section id="logsView" class="page">
+<div class="card tablecard"><div class="cardhead"><div class="cardtitle">▤ Terminalo žurnalas</div><span class="muted">Gyvi boto pranešimai</span></div><div class="logbox" id="logs" style="height:65vh">Dashboard paruoštas. Paleisk botą mygtuku „Paleisti“.</div></div>
+</section>
+</main></div>
+<script>
+let symbol='BTCUSDT', interval='15m', marketChart, candleSeries, volumeSeries, equityChart, equitySeries;
+let activePriceLines=[]; let tradeOverlaySeries=[]; let activePositions=[]; let lastMarketPrice=0;
+function fmtPrice(v){
+ const n=Number(v); if(!Number.isFinite(n)) return '—';
+ const digits=n>=1000?2:n>=1?4:n>=0.01?6:8;
+ return n.toLocaleString('en-US',{minimumFractionDigits:0,maximumFractionDigits:digits});
+}
+function clearTradeLines(){
+ activePriceLines.forEach(line=>{try{candleSeries.removePriceLine(line)}catch(e){}});
+ activePriceLines=[];
+ tradeOverlaySeries.forEach(series=>{try{marketChart.removeSeries(series)}catch(e){}});
+ tradeOverlaySeries=[];
+ document.getElementById('tradeLineLegend').innerHTML='';
+}
+
+function renderChartPosition(price){
+ const box=document.getElementById('chartPositionOverlay');
+ const p=activePositions.find(x=>x.symbol===symbol && Number(x.qty)>0);
+ if(!p){box.classList.add('empty');box.innerHTML='';return;}
+ const entry=Number(p.entry)||0, qty=Number(p.qty)||0, mark=Number(price)||entry;
+ const margin=Number(p.margin)||0, lev=Number(p.leverage)||1, entryFee=Number(p.entry_fee)||0;
+ const dir=String(p.direction||'LONG').toUpperCase(), sign=dir==='LONG'?1:-1;
+ const notional=qty*entry, feeRate=Number(window.currentFeeRate)||0.00055, pnl=sign*qty*(mark-entry)-entryFee-qty*mark*feeRate, pct=margin>0?pnl/margin*100:0;
+ const stopPrice=Number(p.stop)||0, targetPrice=Number(p.target)||0;
+ // Estimates include entry and estimated exit taker fees; funding/slippage may change the final result.
+ const slNet=stopPrice>0?sign*qty*(stopPrice-entry)-entryFee-qty*stopPrice*feeRate:NaN;
+ const tpNet=targetPrice>0?sign*qty*(targetPrice-entry)-entryFee-qty*targetPrice*feeRate:NaN;
+ const capBase=Number(window.currentPortfolioCapital)||200, marginPct=capBase>0?margin/capBase*100:0;
+ const cls=pnl>=0?'green':'red', pnlColor=pnl>=0?'#00d68f':'#ff5d73';
+ box.classList.remove('empty');
+ box.innerHTML=`<div class="pos-title">● AKTYVI ${dir} PAPER POZICIJA · ${p.symbol}</div>
+ <div class="pos-pnl ${cls}">${pnl>=0?'+':''}${pnl.toFixed(4)} USDT (${pct>=0?'+':''}${pct.toFixed(2)}%)</div>
+ <div class="pos-meta">Kiekis: ${qty.toFixed(6)} · Dabartinė: ${fmtPrice(mark)}</div>
+ <div class="pos-meta">Margin: ${money(margin)} USDT (${marginPct.toFixed(1)}%) · Pozicijos vertė: ${money(notional)} USDT · Svertas: ${lev}×</div>
+ <div class="pos-meta">ENTRY ${fmtPrice(entry)} | SL ${fmtPrice(stopPrice)} | TP ${fmtPrice(targetPrice)}</div>
+ <div class="pos-meta"><b style="color:#ff5d73">SL rezultatas: ${Number.isFinite(slNet)?(slNet>=0?'+':'')+slNet.toFixed(4)+' USDT':'—'}</b> · <b style="color:#00d68f">TP rezultatas: ${Number.isFinite(tpNet)?(tpNet>=0?'+':'')+tpNet.toFixed(4)+' USDT':'—'}</b></div>
+ <div class="pos-meta" style="opacity:.72">Apytikslis neto rezultatas su įėjimo ir išėjimo taker mokesčiais; funding ir praslydimas neįtraukti.</div>`;
+}
+
+function showTradeLines(items){
+ clearTradeLines();
+ const colors={entry:'#4da3ff',stop:'#ff5d73',target:'#00d68f',exit:'#f5bd4f'};
+ const labels={entry:'ENTRY / Įėjimas',stop:'STOP LOSS',target:'TAKE PROFIT',exit:'EXIT / Išėjimas'};
+ const valid=(items||[]).filter(x=>Number.isFinite(Number(x.price))&&Number(x.price)>0);
+ for(const item of valid){
+  activePriceLines.push(candleSeries.createPriceLine({
+   price:Number(item.price),color:colors[item.kind]||'#fff',lineWidth:2,lineStyle:0,
+   axisLabelVisible:true,title:labels[item.kind]||item.kind
+  }));
+ }
+ document.getElementById('tradeLineLegend').innerHTML=valid
+  .map(x=>`<span><b style="color:${colors[x.kind]||'#fff'}">━ ${labels[x.kind]||x.kind}:</b> ${fmtPrice(x.price)}</span>`).join('');
+}
+async function focusTrade(sym, lines, ts){
+ symbol=sym; interval='15m';
+ document.querySelectorAll('[data-interval]').forEach(x=>x.classList.toggle('selected',x.dataset.interval===interval));
+ renderMarketButtons(); await loadMarket();
+ showTradeLines(lines);
+ if(ts){
+  const t=Math.floor(new Date(ts).getTime()/1000);
+  if(Number.isFinite(t)) marketChart.timeScale().setVisibleRange({from:t-60*60*24,to:t+60*60*24});
+ }
+ document.getElementById('dashboardView').scrollIntoView({behavior:'smooth',block:'start'});
+}
+function money(n){return (Number(n)||0).toFixed(2)}
+function levelPnl(level,entry,qty,side){
+ const l=Number(level),e=Number(entry),q=Number(qty);
+ if(level===null||level===undefined||level===''||!Number.isFinite(l)||!Number.isFinite(e)||!Number.isFinite(q)||q<=0)return '—';
+ const value=(String(side||'LONG').toUpperCase()==='SHORT'?(e-l):(l-e))*q;
+ const cls=value>=0?'positive':'negative',sign=value>=0?'+':'−';
+ return `<span class="${cls}">${sign}${money(Math.abs(value))} USDT</span>`;
+}
+function levelPct(level,entry,side){
+ const l=Number(level),e=Number(entry);
+ if(level===null||level===undefined||level===''||!Number.isFinite(l)||!Number.isFinite(e)||e<=0)return '—';
+ const pct=(String(side||'LONG').toUpperCase()==='SHORT'?(e-l):(l-e))/e*100;
+ const cls=pct>=0?'positive':'negative',sign=pct>=0?'+':'−';
+ return `<span class="${cls}">${sign}${Math.abs(pct).toFixed(2)}%</span>`;
+}
+function riskLevelCell(sl,tp,entry,qty,side){
+ return `<div class="risk-cell" title="Procentas – kainos pokytis nuo įėjimo; USDT – orientacinis bruto rezultatas be komisinių ir praslydimo">
+ <div class="risk-line"><span>SL ${fmtPrice(sl)}</span><span>(${levelPnl(sl,entry,qty,side)} | ${levelPct(sl,entry,side)})</span></div>
+ <div class="risk-line"><span>TP ${fmtPrice(tp)}</span><span>(${levelPnl(tp,entry,qty,side)} | ${levelPct(tp,entry,side)})</span></div></div>`;
+}
+function fmtTime(s){if(!s)return '—';let d=new Date(s);return isNaN(d)?s:d.toLocaleString('lt-LT',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'})}
+function initCharts(){
+ if(!window.LightweightCharts){document.getElementById('marketInfo').textContent='Grafikų biblioteka nepasiekiama (reikia interneto).';return}
+ const el=document.getElementById('marketChart');
+ marketChart=LightweightCharts.createChart(el,{width:el.clientWidth,height:270,layout:{background:{color:'#101a29'},textColor:'#91a2b9'},grid:{vertLines:{color:'#1e2d40'},horzLines:{color:'#1e2d40'}},rightPriceScale:{borderColor:'#25364d'},timeScale:{borderColor:'#25364d',timeVisible:true},crosshair:{mode:0}});
+ candleSeries=marketChart.addCandlestickSeries({upColor:'#00c98b',downColor:'#ff5d73',borderUpColor:'#00c98b',borderDownColor:'#ff5d73',wickUpColor:'#00c98b',wickDownColor:'#ff5d73'});
+ volumeSeries=marketChart.addHistogramSeries({priceFormat:{type:'volume'},priceScaleId:'',scaleMargins:{top:.82,bottom:0}});
+ equityChart=LightweightCharts.createChart(document.getElementById('equityChart'),{width:document.getElementById('equityChart').clientWidth,height:145,layout:{background:{color:'#101a29'},textColor:'#91a2b9'},grid:{vertLines:{color:'#1e2d40'},horzLines:{color:'#1e2d40'}},rightPriceScale:{borderColor:'#25364d'},timeScale:{visible:false}});
+ equitySeries=equityChart.addAreaSeries({lineColor:'#00d68f',topColor:'rgba(0,214,143,.28)',bottomColor:'rgba(0,214,143,0)'});
+ window.addEventListener('resize',()=>{marketChart.applyOptions({width:el.clientWidth});let e=document.getElementById('equityChart');equityChart.applyOptions({width:e.clientWidth})});
+}
+async function loadMarket(){
+ try{let r=await fetch(`/api/market?symbol=${symbol}&interval=${interval}`);let d=await r.json();if(!r.ok)throw Error(d.error);
+ const precision=Number(d.price)>=1000?2:Number(d.price)>=1?4:Number(d.price)>=0.01?6:8;
+ const minMove=1/Math.pow(10,precision);
+ candleSeries.applyOptions({priceFormat:{type:'price',precision,minMove}});
+ const candleData=d.candles.map(c=>({time:c.time,open:c.open,high:c.high,low:c.low,close:c.close}));
+ candleSeries.setData(candleData); candleSeries._lastCandles=candleData;
+ volumeSeries.setData(d.candles.map(c=>({time:c.time,value:c.volume,color:c.close>=c.open?'rgba(0,201,139,.45)':'rgba(255,93,115,.45)'})));
+ marketChart.timeScale().fitContent();let p=Number(d.price)||0;lastMarketPrice=p;document.getElementById('marketInfo').textContent=`${symbol} · ${interval} · paskutinė kaina ${fmtPrice(p)}`;
+ renderChartPosition(p);
+ const pos=activePositions.find(x=>x.symbol===symbol && Number(x.qty)>0);
+ if(pos) showTradeLines([{kind:'entry',price:pos.entry},{kind:'stop',price:pos.stop},{kind:'target',price:pos.target}]); else clearTradeLines();
+ }catch(e){document.getElementById('marketInfo').textContent='Grafiko klaida: '+e.message}
+}
+
+let assetList=[];
+function renderMarketButtons(){
+ const select=document.getElementById('chartSymbolSelect');
+ if(!select) return;
+ const popular=['BTCUSDT','ETHUSDT','SOLUSDT','XRPUSDT','BNBUSDT','DOGEUSDT','ADAUSDT','TRXUSDT','LINKUSDT','AVAXUSDT','TONUSDT','SUIUSDT','LTCUSDT','BCHUSDT','DOTUSDT','NEARUSDT','APTUSDT','UNIUSDT','ETCUSDT','FILUSDT'];
+ const bySymbol=new Map(assetList.map(a=>[a.symbol,a]));
+ const preferred=popular.filter(x=>bySymbol.has(x));
+ const remaining=assetList.filter(a=>!preferred.includes(a.symbol)).sort((a,b)=>a.symbol.localeCompare(b.symbol));
+ const option=a=>`<option value="${a.symbol}">${a.name}/USDT</option>`;
+ select.innerHTML='<option value="" disabled>Pasirinkti valiutą…</option>'+
+  (preferred.length?'<optgroup label="Populiariausios rinkos">'+preferred.map(x=>option(bySymbol.get(x))).join('')+'</optgroup>':'')+
+  '<optgroup label="Visos USDT poros (A–Z)">'+remaining.map(option).join('')+'</optgroup>';
+ if(!bySymbol.has(symbol)) symbol=preferred[0]||assetList[0]?.symbol||'BTCUSDT';
+ select.value=symbol;
+ if(select.dataset.bound!=='1'){
+  select.dataset.bound='1';
+  select.addEventListener('change',()=>{
+   const value=select.value;
+   if(value && value!==symbol){symbol=value;clearTradeLines();loadMarket();}
+  });
+ }
+}
+function renderMarketSelection(selected){
+ const chosen=new Set(selected);
+ document.getElementById('marketSelection').innerHTML=assetList.map(a=>`<label class="market-option"><input type="checkbox" value="${a.symbol}" ${chosen.has(a.symbol)?'checked':''}><span><strong>${a.name}</strong><small>${a.symbol.replace('USDT','')}/USDT</small></span><span class="ticker">${a.ticker}</span></label>`).join('');
+ updateSelectedCount();
+ document.querySelectorAll('#marketSelection input').forEach(c=>c.addEventListener('change',updateSelectedCount));
+}
+function updateSelectedCount(){
+ const n=document.querySelectorAll('#marketSelection input:checked').length;
+ document.getElementById('selectedCount').textContent=n+' pasirinkta';
+}
+function updateSettingsPreview(){
+ const cap=Number(document.getElementById('cfgCapital').value)||200;
+ const pct=Number(document.getElementById('cfgMarginPct').value)||0;
+ const m=cap*pct/100;
+ const l=Number(document.getElementById('cfgLeverage').value)||1;
+ document.getElementById('settingsPreview').textContent=`${pct.toFixed(1)}% × ${cap.toFixed(2)} USDT = ${m.toFixed(2)} USDT margin; su ${l}× svertu pozicijos vertė ${(m*l).toFixed(2)} USDT.`;
+}
+['cfgCapital','cfgMarginPct','cfgLeverage'].forEach(id=>document.getElementById(id).addEventListener('input',updateSettingsPreview));
+document.getElementById('cfgCapital').addEventListener('input',()=>{document.getElementById('cfgMargin').max=String(Number(document.getElementById('cfgCapital').value)||200);});
+document.getElementById('saveSettings').onclick=async()=>{
+ const msg=document.getElementById('settingsMessage');
+ try{
+  const payload={starting_capital:Number(document.getElementById('cfgCapital').value),trade_margin_pct:Number(document.getElementById('cfgMarginPct').value),leverage:Number(document.getElementById('cfgLeverage').value)};
+  const r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+  const d=await r.json();if(!r.ok)throw Error(d.error||'Nepavyko išsaugoti');
+  msg.textContent='Nustatymai išsaugoti. Jie bus taikomi naujiems sandoriams.';
+ }catch(e){msg.textContent=e.message}
+};
+async function loadMarketConfig(){
+ try{
+  const r=await fetch('/api/status',{cache:'no-store',headers:{'Cache-Control':'no-cache'}});const d=await r.json();
+  assetList=d.assets||[];renderMarketButtons();renderMarketSelection(d.selected_symbols||['BTCUSDT','XRPUSDT']);
+  const c=d.settings||{starting_capital:200,trade_margin:20,leverage:3};
+  document.getElementById('cfgCapital').value=c.starting_capital;
+  document.getElementById('cfgMarginPct').value=c.trade_margin_pct;
+  document.getElementById('cfgLeverage').value=String(c.leverage);updateSettingsPreview();
+ }catch(e){document.getElementById('marketSaveMessage').textContent='Nepavyko gauti valiutų sąrašo: '+e.message}
+}
+document.getElementById('selectAllMarkets').onclick=()=>{document.querySelectorAll('#marketSelection input').forEach(c=>c.checked=true);updateSelectedCount()};
+document.getElementById('selectDefaultMarkets').onclick=()=>{document.querySelectorAll('#marketSelection input').forEach(c=>c.checked=['BTCUSDT','XRPUSDT'].includes(c.value));updateSelectedCount()};
+document.getElementById('saveMarkets').onclick=async()=>{
+ const symbols=[...document.querySelectorAll('#marketSelection input:checked')].map(c=>c.value);
+ const msg=document.getElementById('marketSaveMessage');
+ try{
+  const r=await fetch('/api/markets',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({symbols})});
+  const d=await r.json();if(!r.ok)throw Error(d.error||'Nepavyko išsaugoti');
+  msg.textContent='Išsaugota: '+d.symbols.map(s=>s.replace('USDT','')).join(', ')+'. Dabar gali paleisti botą.';
+  symbol=d.symbols.includes(symbol)?symbol:d.symbols[0];renderMarketButtons();loadMarket();
+ }catch(e){msg.textContent=e.message}
+};
+
+document.querySelectorAll('[data-interval]').forEach(b=>b.onclick=()=>{document.querySelectorAll('[data-interval]').forEach(x=>x.classList.remove('selected'));b.classList.add('selected');interval=b.dataset.interval;clearTradeLines();loadMarket()});
+let refreshInFlight=false;
+async function refresh(){
+ if(refreshInFlight)return;
+ refreshInFlight=true;
+ try{let r=await fetch('/api/status',{cache:'no-store',headers:{'Cache-Control':'no-cache'}});let d=await r.json();if(!r.ok)throw Error(d.error);
+ document.getElementById('status').textContent=d.running?'● ACTIVE':'● STOPPED';document.getElementById('status').className='status'+(d.running?'':' off');
+ document.getElementById('sideStatus').textContent=d.running?'Botas veikia':'Botas sustabdytas';
+  window.currentPortfolioCapital=Number(d.portfolio?.starting_capital)||200;
+  window.currentFeeRate=Number(d.fee_model?.rate)||0.00055;
+  const total=Number(d.total_pnl)||0, unreal=Number(d.unrealized_pnl)||0;
+  document.getElementById('capital').innerHTML=money(d.portfolio?.equity ?? d.settings?.starting_capital ?? 200)+' <small>USDT</small>';
+  document.getElementById('reservedMargin').innerHTML=money(d.portfolio?.reserved_margin ?? 0)+' <small>USDT</small>';
+  const totalEl=document.getElementById('totalPnl');
+  totalEl.textContent=(total>=0?'+':'')+money(total)+' USDT';
+  totalEl.style.color=total>=0?'#00d68f':'#ff5d73';
+  const realizedValue=Number(d.realized_pnl)||0;
+  const realizedEl=document.getElementById('realized');
+  realizedEl.textContent=(realizedValue>=0?'+':'')+money(realizedValue)+' USDT';
+  realizedEl.style.color=realizedValue>=0?'#00d68f':'#ff5d73';
+  const unrealEl=document.getElementById('unrealized');
+  unrealEl.textContent=(unreal>=0?'+':'')+money(unreal)+' USDT';
+  unrealEl.style.color=unreal>=0?'#00d68f':'#ff5d73';
+ document.getElementById('apiCost').textContent='$'+Number(d.api_cost).toFixed(4);
+ document.getElementById('winRate').textContent=Number(d.win_rate).toFixed(0)+'%';
+ document.getElementById('tradeCount').textContent=d.closed_trades;
+ document.getElementById('dbpath').textContent=d.db;
+ let open=d.state.filter(s=>Number(s.qty)>0); activePositions=open;
+ document.getElementById('noPositions').style.display=open.length?'none':'grid';
+ document.getElementById('positions').innerHTML=open.map((s,i)=>{
+  const dec=(d.decisions||[]).find(x=>x.symbol===s.symbol);
+  const mark=Number(s.mark_price)||Number(dec?.price)||Number(s.entry)||0;
+  const qty=Number(s.qty)||0, entry=Number(s.entry)||0;
+  const invested=Number(s.margin)||0;
+  const entryFee=Number(s.entry_fee)||0;
+  const exitFee=Number(s.estimated_exit_fee ?? qty*mark*window.currentFeeRate);
+  const dir=String(s.direction||'LONG').toUpperCase(), sign=dir==='LONG'?1:-1;
+  const gross=Number(s.gross_pnl ?? sign*qty*(mark-entry));
+  const fees=Number(s.estimated_fees ?? (entryFee+exitFee));
+  const pnl=Number(s.net_pnl ?? (gross-fees));
+  const pct=invested>0?pnl/invested*100:0;
+  const lev=Number(s.leverage)||1;
+  const capitalBase=Number(d.portfolio?.starting_capital)||200;
+  const marginPct=capitalBase>0?invested/capitalBase*100:0;
+  const cls=pnl>=0?'green':'red', pnlColor=pnl>=0?'#00d68f':'#ff5d73';
+  const direction=String(s.direction||'LONG').toUpperCase();
+  const directionClass=direction==='SHORT'?'direction-short':'direction-long';
+  return `<tr class="click-row" data-open-index="${i}" title="Paspausk – parodyti sandorį grafike"><td><button class="close-position" data-close-symbol="${s.symbol}" style="padding:4px 8px;font-size:10px;background:#6c2433;border-color:#a53b50;color:#fff">CLOSE</button> <button class="edit-position" data-edit-symbol="${s.symbol}" style="padding:4px 7px;font-size:10px">EDIT</button></td><td><b>${s.symbol}</b></td><td>${money(invested)} <small>USDT</small></td><td>${marginPct.toFixed(1)}%</td><td class="${cls}" style="color:${pnlColor}">${pnl>=0?'+':''}${money(pnl)} USDT</td><td class="${cls}" style="color:${pnlColor}">${pct>=0?'+':''}${pct.toFixed(2)}%</td><td><b class="${directionClass}">${direction}</b></td><td>${qty.toFixed(4)}</td><td>${fmtPrice(entry)}</td><td><span class="lev-badge">${lev.toFixed(1)}×</span></td><td class="${gross>=0?'green':'red'}">${gross>=0?'+':''}${money(gross)}</td><td class="muted">−${money(fees)}</td><td>${fmtPrice(s.stop)}</td><td>${fmtPrice(s.target)}</td></tr>`;
+ }).join('');
+ if(marketChart){renderChartPosition(lastMarketPrice);const cp=open.find(x=>x.symbol===symbol);if(cp)showTradeLines([{kind:'entry',price:cp.entry},{kind:'stop',price:cp.stop},{kind:'target',price:cp.target}]);else clearTradeLines();}
+ open.forEach((s,i)=>{const row=document.querySelector(`[data-open-index="${i}"]`);if(row)row.onclick=()=>{document.querySelectorAll('#positions tr').forEach(x=>x.style.outline='');row.style.outline='1px solid #4da3ff';focusTrade(s.symbol,[{kind:'entry',price:s.entry},{kind:'stop',price:s.stop},{kind:'target',price:s.target}]);};});
+ document.querySelectorAll('.edit-position').forEach(btn=>btn.onclick=async(ev)=>{
+  ev.stopPropagation();
+  const sym=btn.dataset.editSymbol, pos=open.find(x=>x.symbol===sym);
+  const cap=Number(d.portfolio?.starting_capital)||200;
+  const currentPct=Number(pos.margin||0)/cap*100;
+  const pctRaw=prompt(`${sym} · Trade margin (% bendro ${cap.toFixed(2)} USDT kapitalo):`,currentPct.toFixed(1));
+  if(pctRaw===null)return;
+  const levRaw=prompt(`${sym} · Svertas (1–10×):`,String(Number(pos.leverage)||1));
+  if(levRaw===null)return;
+  try{
+   const rr=await fetch('/api/position/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({symbol:sym,margin_pct:Number(pctRaw),leverage:Number(levRaw)})});
+   const out=await rr.json();if(!rr.ok)throw Error(out.error||'Nepavyko pakeisti pozicijos');
+   await refresh();
+  }catch(err){alert(err.message)}
+ });
+ document.querySelectorAll('.close-position').forEach(btn=>btn.onclick=async(ev)=>{
+  ev.stopPropagation();
+  const sym=btn.dataset.closeSymbol;
+  if(!confirm(`${sym}: uždaryti visą aktyvią PAPER poziciją rinkos kaina? Bus apskaičiuoti slippage ir Bybit taker mokesčiai.`))return;
+  btn.disabled=true; btn.textContent='WAIT…';
+  try{
+   const rr=await fetch('/api/position/close',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({symbol:sym})});
+   const out=await rr.json(); if(!rr.ok)throw Error(out.error||'Nepavyko pateikti uždarymo prašymo');
+   alert(out.message||`${sym}: uždarymo prašymas pateiktas.`);
+   await refresh();
+  }catch(err){alert(err.message);btn.disabled=false;btn.textContent='CLOSE'}
+ });
+ let dec=d.decisions||[];document.getElementById('decisionCount').textContent=dec.length+' įrašų';
+ document.getElementById('decisions').innerHTML=dec.slice(0,8).map(x=>{const src=String(x.source||'AI').toUpperCase();const cls=src==='LOCAL'?'local':src==='POSITION'?'position':'ai';const label=src==='POSITION'?'POS':src;const action=String(x.action||'').toUpperCase();const opened=x.status==='Opened';const stateText=(action==='BUY'||action==='SELL')?(opened?'Opened':'Not opened'):(action==='UPDATE'?(x.status||'—'):'—');return `<tr><td>${fmtTime(x.ts)}</td><td>${x.symbol}</td><td><span class="source-pill ${cls}">${label}</span></td><td><span class="pill ${x.action}">${x.action}</span></td><td>${(Number(x.confidence)*100).toFixed(0)}%</td><td>${fmtPrice(x.price)}</td><td><span class="pill ${opened?'BUY':'HOLD'}">${stateText}</span></td></tr>`}).join('');
+ document.getElementById('analysisCount').textContent=dec.length+' įrašų';
+ document.getElementById('fullDecisions').innerHTML=dec.map(x=>{const src=String(x.source||'AI').toUpperCase();const cls=src==='LOCAL'?'local':src==='POSITION'?'position':'ai';const label=src==='POSITION'?'POSITION':src;const a=String(x.action||'').toUpperCase();const opened=x.status==='Opened';const status=(a==='BUY'||a==='SELL')?(opened?'Opened':'Not opened'):(a==='UPDATE'?(x.status||'—'):'—');const g=x.gate_passed===0?'Blocked':x.gate_passed===1?'Passed':'—';const q=x.analysis||{};const n=v=>v===null||v===undefined?'—':Number(v).toFixed(2);const tech=Object.keys(q).length?`EMA20 ${n(q.ema20)} · EMA50 ${n(q.ema50)} · EMA200 ${n(q.ema200)}<br>RSI ${n(q.rsi)} · ADX ${n(q.adx)} · MACD ${n(q.macd_hist)}<br>ATR ${n(q.atr)} · Vol ${n(q.volume_ratio)}x<br>S ${n(q.support_20)} / R ${n(q.resistance_20)}`:'Techninių duomenų nėra';return `<tr><td>${fmtTime(x.ts)}</td><td>${x.symbol}</td><td><span class="source-pill ${cls}">${label}</span></td><td><span class="pill ${x.action}">${x.action}</span></td><td>${(Number(x.confidence)*100).toFixed(0)}%</td><td>${fmtPrice(x.price)}</td><td><span class="pill ${opened?'BUY':'HOLD'}">${status}</span></td><td>${g}${x.gate_reason?'<br>'+String(x.gate_reason).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;'):''}</td><td class="reason-cell">${tech}</td><td class="reason-cell">${(x.reason||'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')}</td></tr>`}).join('');
+ const openRows=(d.state||[]).filter(p=>Number(p.qty||0)>0);
+ const closedRows=d.trades||[];
+ const durationText=(a,b)=>{if(!a)return '—';const x=Date.parse(a),y=b?Date.parse(b):Date.now();if(!Number.isFinite(x)||!Number.isFinite(y)||y<x)return '—';const m=Math.floor((y-x)/60000),days=Math.floor(m/1440),hours=Math.floor((m%1440)/60),mins=m%60;return days?`${days}d ${hours}h`:(hours?`${hours}h ${mins}m`:`${mins}m`)};
+ const pctText=(p,m)=>Number(m)>0?`${Number(p)/Number(m)*100>=0?'+':''}${(Number(p)/Number(m)*100).toFixed(2)}%`:'—';
+ const rText=(p,qty,entry,initial)=>{const risk=Number(qty||0)*Math.abs(Number(entry||0)-Number(initial||0));return risk>0?`${(Number(p||0)/risk)>=0?'+':''}${(Number(p||0)/risk).toFixed(2)}R`:'—'};
+ document.getElementById('tradeHistoryCount').textContent=`${openRows.length} aktyvūs · ${closedRows.length} uždaryti`;
+ const openHtml=openRows.map((p,i)=>{
+   const pnl=Number(p.net_pnl||0),dir=String(p.direction||'LONG').toUpperCase(),margin=Number(p.margin||0);
+   const r=rText(p.gross_pnl,p.qty,p.entry,p.initial_stop);
+   return `<tr class="click-row" data-open-index="${i}" title="Aktyvi pozicija – paspausk, kad parodytum lygius grafike">
+   <td><span class="status-open">● OPEN</span><span class="sub">${durationText(p.entry_ts,null)}</span></td>
+   <td><span class="mainval">${p.symbol||''}</span><span class="sub ${dir==='LONG'?'side-long':'side-short'}">${dir}</span></td>
+   <td class="mainval">${fmtPrice(p.entry)}</td>
+   <td class="mainval">${fmtPrice(p.mark_price||p.entry)}</td>
+   <td>${Number(p.qty||0).toFixed(5)}<span class="sub">${Number(p.leverage||1).toFixed(1)}x · ${money(margin)} USDT</span></td>
+   <td class="${pnl>=0?'positive':'negative'}">${pnl>=0?'+':''}${money(pnl)}<span class="sub ${pnl>=0?'positive':'negative'}">${pctText(pnl,margin)}</span></td>
+   <td class="${pnl>=0?'positive':'negative'}">${r}</td>
+   <td>${riskLevelCell(p.stop,p.target,p.entry,p.qty,dir)}</td>
+   <td>${Number(p.tp_activated||0)===1?'<span class="positive">● ACTIVE</span><span class="sub">1.5 ATR · po TP</span>':'<span class="muted">—</span><span class="sub">neaktyvuotas</span>'}</td>
+   <td>${fmtTime(p.entry_ts)}</td>
+   <td><span class="reason-tag">${p.analysis_status||'POSITION ACTIVE'}</span><span class="sub">${p.tp_activated?'TP reached · trailing':'SL/TP protection active'}</span></td></tr>`;
+ }).join('');
+ const closedHtml=closedRows.map((t,i)=>{
+   const pnl=Number(t.pnl||0),margin=Number(t.margin||0),dir=String(t.direction||'LONG').toUpperCase();
+   const r=rText(pnl,t.qty,t.entry,t.initial_stop);
+   const riskLevels=(t.entry_stop||t.target)?riskLevelCell(t.entry_stop,t.target,t.entry,t.qty,dir):'—<span class="sub">senesniam sandoriui duomenų nėra</span>';
+   const sizeMeta=margin>0?`${Number(t.leverage||1).toFixed(1)}x · ${money(margin)} USDT`:'istoriniai duomenys';
+   return `<tr class="click-row" data-trade-index="${i}" title="Uždarytas sandoris – paspausk, kad parodytum įėjimą/išėjimą grafike">
+   <td><span class="status-closed">CLOSED</span><span class="sub">${durationText(t.entry_ts,t.exit_ts)}</span></td>
+   <td><span class="mainval">${t.symbol||''}</span><span class="sub ${dir==='LONG'?'side-long':'side-short'}">${dir}</span></td>
+   <td class="mainval">${fmtPrice(t.entry)}</td>
+   <td class="mainval">${fmtPrice(t.exit)}</td>
+   <td>${Number(t.qty||0).toFixed(5)}<span class="sub">${sizeMeta}</span></td>
+   <td class="${pnl>=0?'positive':'negative'}">${pnl>=0?'+':''}${money(pnl)}<span class="sub ${pnl>=0?'positive':'negative'}">${pctText(pnl,margin)}</span></td>
+   <td class="${pnl>=0?'positive':'negative'}">${r}</td>
+   <td class="risk-cell">${riskLevels}</td>
+   <td>${String(t.reason||"").toUpperCase().includes("TRAILING_STOP")?'<span class="positive">● TRAILING STOP</span>':'<span class="muted">—</span><span class="sub">neužfiksuota</span>'}</td>
+   <td>${fmtTime(t.exit_ts)}</td>
+   <td><span class="reason-tag">${t.reason||'—'}</span></td></tr>`;
+ }).join('');
+ document.getElementById('tradeHistory').innerHTML=openHtml+closedHtml;
+ closedRows.forEach((t,i)=>{const row=document.querySelector(`[data-trade-index="${i}"]`);if(row)row.onclick=()=>openTradeDetails(t.id);});
+ openRows.forEach((p,i)=>{const row=document.querySelector(`[data-open-index="${i}"]`);if(row)row.onclick=()=>focusTrade(p.symbol,[{kind:'entry',price:p.entry},{kind:'stop',price:p.stop},{kind:'target',price:p.target}],p.entry_ts||null);});
+ document.getElementById('stats').innerHTML=`Laimėti sandoriai <b style="float:right;color:var(--green)">${d.wins}</b><br>Pralaimėti sandoriai <b style="float:right;color:var(--red)">${d.losses}</b><br>Win rate <b style="float:right">${Number(d.win_rate).toFixed(1)}%</b><br>Uždaryti sandoriai <b style="float:right">${d.closed_trades}</b><br>Boto API (įvertis) <b title="Pagal tokenus ir modelio tarifus; ne viso OpenAI projekto sąskaita" style="float:right;color:var(--blue)">$${Number(d.api_cost).toFixed(4)}</b>`;
+ document.getElementById('logs').innerHTML=d.logs.map(x=>`<div class="logline ${x.message.includes('ERROR')?'error':''}"><span style="color:#627994">${x.time}</span> ${x.message.replaceAll('<','&lt;')}</div>`).join('')||'Laukiama boto žurnalo…';
+  if(equitySeries){let points=(d.equity_history||[]).map(x=>({time:Number(x.time),value:Number(x.value)}));if(points.length)equitySeries.setData(points);else equitySeries.setData([{time:Math.floor(Date.now()/1000)-86400,value:200},{time:Math.floor(Date.now()/1000),value:200}]);}
+ }catch(e){document.getElementById('logs').textContent='DB / API klaida: '+e.message}
+ finally{refreshInFlight=false}
+}
+document.getElementById('start').onclick=async()=>{await fetch('/api/start',{method:'POST'});refresh()};
+document.getElementById('stop').onclick=async()=>{await fetch('/api/stop',{method:'POST'});refresh()};
+
+document.querySelectorAll('.nav[data-page]').forEach(n=>n.addEventListener('click',()=>{
+ document.querySelectorAll('.nav[data-page]').forEach(x=>x.classList.remove('active'));
+ document.querySelectorAll('.page').forEach(x=>x.classList.remove('active'));
+ n.classList.add('active');document.getElementById(n.dataset.page).classList.add('active');
+ if(n.dataset.page==='dashboardView' && marketChart) marketChart.timeScale().fitContent(); if(n.dataset.page==='aiSettingsView') loadAISettings();
+}));
+async function loadAISettings(){
+ try{const r=await fetch('/api/status',{cache:'no-store'});const d=await r.json();const a=d.ai_settings||{};
+ document.getElementById('aiEnabled').checked=a.enabled!==false;
+ document.getElementById('aiManagePositions').checked=a.manage_open_positions!==false;
+ const daily=Number(a.daily_budget_usd??3.00), lifetime=Number(a.lifetime_budget_usd??4.50);
+ const setNum=(id,v)=>{const el=document.getElementById(id);el.value=String(v);el.setAttribute('value',String(v));};
+ setNum('aiDailyBudget',daily); setNum('aiLifetimeBudget',lifetime);
+ setNum('aiMaxTokens',a.max_output_tokens??650); setNum('aiCallsHour',a.max_calls_per_hour??30);
+ const cost=Number(d.api_cost||0), dailyCost=Number(d.daily_api_cost||0);const toks=d.api_tokens||{};
+ document.getElementById('aiUsageSummary').textContent=`Boto API sąnaudų įvertis: iš viso $${cost.toFixed(4)} · šiandien (UTC) $${dailyCost.toFixed(4)} · įvesties tokenai: ${Number(toks.input_tokens||0).toLocaleString()} · išvesties tokenai: ${Number(toks.output_tokens||0).toLocaleString()}.`;
+ document.getElementById('aiBudgetStatus').textContent=`Liko pagal dienos limitą: $${Math.max(0,daily-dailyCost).toFixed(4)} · liko pagal bendrą limitą: $${Math.max(0,lifetime-cost).toFixed(4)}. Jei šiandienos išlaidos jau viršijo $${daily.toFixed(2)}, AI atsinaujins tik padidinus dienos limitą arba prasidėjus naujai UTC dienai.`;
+ }catch(e){document.getElementById('aiSettingsMessage').textContent=e.message}
+}
+document.getElementById('saveAISettings').onclick=async()=>{
+ const msg=document.getElementById('aiSettingsMessage');
+ const payload={mode:document.getElementById('tradingMode').value,enabled:document.getElementById('aiEnabled').checked,manage_open_positions:document.getElementById('aiManagePositions').checked,
+ daily_budget_usd:Number(document.getElementById('aiDailyBudget').value||3),lifetime_budget_usd:Number(document.getElementById('aiLifetimeBudget').value||4.5),
+ max_output_tokens:Number(document.getElementById('aiMaxTokens').value),max_calls_per_hour:Number(document.getElementById('aiCallsHour').value)};
+ try{const r=await fetch('/api/ai-settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const d=await r.json();if(!r.ok)throw Error(d.error||'Nepavyko išsaugoti');msg.textContent='AI nustatymai išsaugoti. Dienos limitas bus $'+Number(d.ai_settings.daily_budget_usd).toFixed(2)+'. Dabar perkrauk puslapį ir paleisk botą.';loadAISettings();}catch(e){msg.textContent=e.message}
+};
+initCharts();loadMarketConfig().then(()=>loadMarket());loadAISettings();refresh();setInterval(refresh,3000);setInterval(loadMarket,5000);
+
+// Grafana-style panel layout: drag by the ⠿ handle, resize from bottom-right.
+// Layout is saved locally in this browser and can be reset from the toolbar.
+(function(){
+ const grid=document.getElementById('dashboardGrid'); if(!grid)return;
+ const key='paper-dashboard-layout-v5813';
+ const panels=()=>Array.from(grid.querySelectorAll('.dash-panel'));
+ function save(){
+  const state={};
+  panels().forEach((p,i)=>state[p.dataset.panel]={span:parseInt(p.style.getPropertyValue('--span'))||4,rows:parseInt(p.style.getPropertyValue('--rows'))||1,order:i});
+  try{localStorage.setItem(key,JSON.stringify(state));}catch(e){}
+ }
+ function load(){
+  let state={};try{state=JSON.parse(localStorage.getItem(key)||'{}')||{};}catch(e){}
+  panels().forEach(p=>{const v=state[p.dataset.panel];if(v){p.style.setProperty('--span',Math.max(1,Math.min(12,v.span||4)));p.style.setProperty('--rows',Math.max(4,Math.min(30,(v.rows||1)<=4?((v.rows||1)===1?7:13):(v.rows||7))));}});
+  const order=Object.entries(state).sort((a,b)=>(a[1].order??99)-(b[1].order??99));
+  order.forEach(([id])=>{const p=panels().find(x=>x.dataset.panel===id);if(p)grid.appendChild(p);});
+ }
+ let dragged=null;
+ panels().forEach(p=>{
+  const grip=p.querySelector('.panel-grip');
+  if(grip){
+   grip.draggable=true;
+   grip.addEventListener('dragstart',e=>{dragged=p;p.classList.add('dragging');e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',p.dataset.panel);});
+   grip.addEventListener('dragend',()=>{p.classList.remove('dragging');panels().forEach(x=>x.classList.remove('drop-target'));dragged=null;save();});
+  }
+  p.addEventListener('dragover',e=>{if(dragged&&dragged!==p){e.preventDefault();p.classList.add('drop-target');}});
+  p.addEventListener('dragleave',()=>p.classList.remove('drop-target'));
+  p.addEventListener('drop',e=>{
+   if(!dragged||dragged===p)return;
+   e.preventDefault();p.classList.remove('drop-target');
+   const r=p.getBoundingClientRect();
+   const vertical=e.clientY>=r.top+r.height/2;
+   const horizontal=e.clientX>=r.left+r.width/2;
+   const after=(r.width>r.height*1.25)?horizontal:vertical;
+   if(after)p.after(dragged);else p.before(dragged);
+   save();window.dispatchEvent(new Event('resize'));
+  });
+  const yHandle=p.querySelector('.resize-y-grip');
+  if(yHandle){
+   yHandle.addEventListener('pointerdown',e=>{
+    e.preventDefault();e.stopPropagation();
+    const startY=e.clientY,startRows=parseInt(getComputedStyle(p).getPropertyValue('--rows'))||7,rowHeight=24;
+    yHandle.setPointerCapture(e.pointerId);
+    const move=ev=>{const rows=Math.max(4,Math.min(30,Math.round(startRows+(ev.clientY-startY)/rowHeight)));p.style.setProperty('--rows',rows);window.dispatchEvent(new Event('resize'));};
+    const up=()=>{yHandle.removeEventListener('pointermove',move);yHandle.removeEventListener('pointerup',up);save();};
+    yHandle.addEventListener('pointermove',move);yHandle.addEventListener('pointerup',up);
+   });
+  }
+  const handle=p.querySelector('.resize-grip');
+  if(handle){
+   handle.addEventListener('pointerdown',e=>{
+    e.preventDefault();e.stopPropagation();const startX=e.clientX,startY=e.clientY;
+    const startSpan=parseInt(getComputedStyle(p).getPropertyValue('--span'))||4;
+    const startRows=parseInt(getComputedStyle(p).getPropertyValue('--rows'))||1;
+    const colWidth=grid.clientWidth/12;const rowHeight=24;
+    handle.setPointerCapture(e.pointerId);
+    const move=ev=>{
+     const span=Math.max(1,Math.min(12,Math.round(startSpan+(ev.clientX-startX)/colWidth)));
+     const rows=Math.max(4,Math.min(30,Math.round(startRows+(ev.clientY-startY)/rowHeight)));
+     p.style.setProperty('--span',span);p.style.setProperty('--rows',rows);
+    };
+    const up=()=>{handle.removeEventListener('pointermove',move);handle.removeEventListener('pointerup',up);save();};
+    handle.addEventListener('pointermove',move);handle.addEventListener('pointerup',up);
+   });
+  }
+ });
+ load();
+})();
+
+function tdEsc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function closeTradeDrawer(){document.getElementById('tradeDrawer').classList.remove('open');document.getElementById('tradeDrawerBackdrop').classList.remove('open');if(tradeDetailChart){try{tradeDetailChart.remove();}catch(e){}tradeDetailChart=null;}if(tradeDetailResizeObserver){tradeDetailResizeObserver.disconnect();tradeDetailResizeObserver=null;}}
+
+let tradeDetailChart=null, tradeDetailResizeObserver=null;
+async function renderTradeCandles(t){
+ const host=document.getElementById('tdChart');
+ if(tradeDetailChart){try{tradeDetailChart.remove();}catch(e){}tradeDetailChart=null;}
+ if(tradeDetailResizeObserver){tradeDetailResizeObserver.disconnect();tradeDetailResizeObserver=null;}
+ host.innerHTML='<div class="muted" style="padding:18px">Kraunamos istorinės Bybit žvakės…</div>';
+ if(!window.LightweightCharts){host.innerHTML='<div class="muted" style="padding:18px">Grafikų biblioteka nepasiekiama. Patikrink interneto ryšį.</div>';return;}
+ if(!t.exit_ts){host.innerHTML='<div class="muted" style="padding:18px">Interaktyvus istorinis grafikas skirtas uždarytiems sandoriams.</div>';return;}
+ const res=await fetch('/api/trade-chart/'+encodeURIComponent(t.id));
+ const data=await res.json();
+ if(!res.ok||!data.ok)throw new Error(data.error||'Nepavyko gauti istorinių žvakių');
+ if(!data.candles||!data.candles.length){host.innerHTML='<div class="muted" style="padding:18px">Bybit nepateikė žvakių šiam sandorio laikotarpiui.</div>';return;}
+ host.innerHTML='';
+ const chart=LightweightCharts.createChart(host,{width:host.clientWidth,height:300,
+  layout:{background:{color:'#101e30'},textColor:'#91a2b9'},
+  grid:{vertLines:{color:'#1e2d40'},horzLines:{color:'#1e2d40'}},
+  rightPriceScale:{borderColor:'#25364d'},
+  timeScale:{borderColor:'#25364d',timeVisible:true,secondsVisible:false},
+  crosshair:{mode:0},
+  handleScroll:{mouseWheel:true,pressedMouseMove:true,horzTouchDrag:true,vertTouchDrag:false},
+  handleScale:{mouseWheel:true,pinch:true,axisPressedMouseMove:true}});
+ const candles=chart.addCandlestickSeries({upColor:'#00c98b',downColor:'#ff5d73',borderUpColor:'#00c98b',borderDownColor:'#ff5d73',wickUpColor:'#00c98b',wickDownColor:'#ff5d73'});
+ candles.setData(data.candles);
+ candles.createPriceLine({price:Number(t.entry),color:'#22c99a',lineWidth:2,lineStyle:2,axisLabelVisible:true,title:'ENTRY'});
+ candles.createPriceLine({price:Number(t.exit),color:'#f08a72',lineWidth:2,lineStyle:2,axisLabelVisible:true,title:'EXIT'});
+ const nearest=target=>data.candles.reduce((a,b)=>Math.abs(b.time-target)<Math.abs(a.time-target)?b:a,data.candles[0]);
+ const entryCandle=nearest(data.entry_time),exitCandle=nearest(data.exit_time);
+ candles.setMarkers([
+  {time:entryCandle.time,position:'belowBar',color:'#22c99a',shape:'arrowUp',text:`ENTRY ${Number(t.entry).toPrecision(7)}`},
+  {time:exitCandle.time,position:'aboveBar',color:'#f08a72',shape:'arrowDown',text:`EXIT ${Number(t.exit).toPrecision(7)}`}
+ ]);
+ chart.timeScale().fitContent();
+ tradeDetailChart=chart;
+ const ro=new ResizeObserver(()=>{if(tradeDetailChart&&host.clientWidth)tradeDetailChart.applyOptions({width:host.clientWidth});});
+ ro.observe(host);tradeDetailResizeObserver=ro;
+ document.getElementById('tdInterval').textContent=`Bybit · ${data.interval} · ${data.candles.length} žvakių`;
+}
+async function openTradeDetails(id){
+ const drawer=document.getElementById('tradeDrawer'),back=document.getElementById('tradeDrawerBackdrop');
+ drawer.classList.add('open');back.classList.add('open');
+ document.getElementById('tdTitle').textContent='TRADE DETAILS';
+ document.getElementById('tdSubtitle').textContent='Kraunami sandorio duomenys…';
+ document.getElementById('tdSummary').innerHTML='';
+ document.getElementById('tdChart').innerHTML='<div class="muted">Kraunami kainos duomenys…</div>';
+ document.getElementById('tdTimeline').innerHTML='<div class="muted">Kraunama analizės istorija…</div>';
+ try{
+  const res=await fetch('/api/trade/'+encodeURIComponent(id));const d=await res.json();if(!res.ok||!d.ok)throw new Error(d.error||'Nepavyko gauti sandorio');
+  const t=d.trade,dir=String(t.direction||'LONG').toUpperCase(),pnl=Number(t.pnl||0),fmt=n=>Number(n||0).toLocaleString('en-US',{maximumFractionDigits:8});
+  document.getElementById('tdTitle').textContent=`${t.symbol} · ${dir}`;
+  document.getElementById('tdSubtitle').textContent=`Sandoris #${t.id} · ${t.reason||'—'}`;
+  const dur=(new Date(t.exit_ts)-new Date(t.entry_ts))/60000;
+  const stats=[['Grynasis P/L',`${pnl>=0?'+':''}${pnl.toFixed(2)} USDT`],['Kainos įėjimas',fmt(t.entry)],['Kainos išėjimas',fmt(t.exit)],['Kiekis',fmt(t.qty)],['Svertas',t.leverage?`${fmt(t.leverage)}x`:'—'],['Trukmė',Number.isFinite(dur)?`${Math.max(0,Math.round(dur))} min`:'—']];
+  document.getElementById('tdSummary').innerHTML=stats.map((x,i)=>`<div class="td-stat"><small>${x[0]}</small><b class="${i===0?(pnl>=0?'positive':'negative'):''}">${tdEsc(x[1])}</b></div>`).join('');
+  const snaps=d.snapshots||[];
+  await renderTradeCandles(t);
+  const events=[];
+  (d.decisions||[]).forEach(x=>events.push({ts:x.ts,type:`SPRENDIMAS · ${x.action||'—'}`,desc:x.reason||'Sprendimo paaiškinimas neišsaugotas.',meta:`Kaina: ${fmt(x.price)} · Pasitikėjimas: ${x.confidence==null?'—':(Number(x.confidence)*100).toFixed(0)+'%'}`}));
+  snaps.forEach(x=>events.push({ts:x.ts,type:'RINKOS SNAPSHOT',desc:x.rationale||x.gate_reason||'Išsaugota techninių rodiklių momentinė kopija.',meta:`Kaina ${fmt(x.price)} · RSI ${fmt(x.rsi)} · ADX ${fmt(x.adx)} · MACD ${fmt(x.macd_hist)} · ATR ${fmt(x.atr)} · Volume ${fmt(x.volume_ratio)}`}));
+  events.push({ts:t.entry_ts,type:'ENTRY · POZICIJA ATIDARYTA',desc:`${dir} pozicija atidaryta už ${fmt(t.entry)}.`,meta:`Pradinis SL: ${fmt(t.initial_stop||t.entry_stop)} · TP: ${fmt(t.target)}`});
+  events.push({ts:t.exit_ts,type:`EXIT · ${t.reason||'UŽDARYTA'}`,desc:`Pozicija uždaryta už ${fmt(t.exit)}. Rezultatas ${pnl>=0?'+':''}${pnl.toFixed(2)} USDT.`,meta:`Sandorio trukmė: ${Number.isFinite(dur)?Math.round(dur)+' min':'—'}`});
+  events.sort((a,b)=>String(a.ts).localeCompare(String(b.ts)));
+  document.getElementById('tdTimeline').innerHTML=events.length?events.map(e=>`<div class="td-event"><time>${tdEsc(e.ts?new Date(e.ts).toLocaleString():'—')}</time><div><b>${tdEsc(e.type)}</b><p>${tdEsc(e.desc)}</p><div class="td-metrics">${tdEsc(e.meta||'')}</div></div></div>`).join(''):'<div class="muted">Šiam sandoriui analizės įrašų nerasta.</div>';
+ }catch(e){document.getElementById('tdSubtitle').textContent='Klaida';document.getElementById('tdTimeline').innerHTML=`<div class="negative">${tdEsc(e.message)}</div>`;}
+}
+document.addEventListener('keydown',e=>{if(e.key==='Escape')closeTradeDrawer();});
+</script>
+<div id="tradeDrawerBackdrop" class="trade-drawer-backdrop" onclick="closeTradeDrawer()"></div>
+<aside id="tradeDrawer" class="trade-drawer" aria-label="Sandorio informacija">
+ <div class="trade-drawer-head"><div><div class="cardtitle" id="tdTitle">TRADE DETAILS</div><div class="muted" id="tdSubtitle">Sandorio istorija</div></div><button class="td-close" onclick="closeTradeDrawer()">✕</button></div>
+ <div id="tdSummary" class="td-summary"></div>
+ <div class="td-section"><div class="td-section-title">INTERAKTYVUS ŽVAKIŲ GRAFIKAS · TIK ŠIO SANDORIO LAIKOTARPIS</div><div id="tdChart" class="td-chart"><div class="muted">Kraunami duomenys…</div></div><div class="td-legend"><span>● ENTRY · atidarymas</span><span>● EXIT · uždarymas</span><span id="tdInterval">Bybit istorinės žvakės</span></div></div>
+ <div class="td-section"><div class="td-section-title">ANALIZĖS IR SPRENDIMŲ LAIKO JUOSTA</div><div id="tdTimeline" class="td-timeline"></div></div>
+</aside>
+</body></html>
+"""
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--no-browser", action="store_true")
+    args = parser.parse_args()
+    if not args.no_browser:
+        threading.Timer(1.2, lambda: webbrowser.open("http://127.0.0.1:8765")).start()
+    print("V5.8.65 dashboard: http://127.0.0.1:8765", flush=True)
+    # Starting the dashboard service also starts PAPER trading by default.
+    try:
+        # start() accesses Flask-backed helpers; provide the application context
+        # during automatic PAPER worker startup.
+        with app.app_context():
+            start()
+        log("V5.8.64: dashboard startup requested PAPER trading automatically.")
+    except Exception as startup_error:
+        log(f"ERROR: automatic PAPER trading startup failed: {startup_error}")
+    app.run(host="127.0.0.1", port=8765, debug=False, threaded=True)

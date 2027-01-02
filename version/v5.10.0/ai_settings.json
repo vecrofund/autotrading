@@ -1,0 +1,9 @@
+{
+  "mode": "LOCAL",
+  "enabled": true,
+  "daily_budget_usd": 4.0,
+  "lifetime_budget_usd": 4.5,
+  "max_output_tokens": 650,
+  "max_calls_per_hour": 30,
+  "manage_open_positions": true
+}

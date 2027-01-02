@@ -1,0 +1,6 @@
+{
+  "starting_capital": 200.0,
+  "position_notional_pct": 5.0,
+  "leverage": 10.0,
+  "max_open_positions": 8
+}

@@ -1,0 +1,1003 @@
+#!/usr/bin/env python3
+"""Isolated forward PAPER strategy observer.
+
+This module never submits orders and never writes to the live PAPER trading DB.
+It creates independent virtual portfolios in ~/autotrading/strategies/forward_paper.sqlite3.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import sqlite3
+import threading
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+from typing import Any
+
+LOCK = threading.RLock()
+STRATEGY_NAMES = {
+    "CURRENT_GATE": "Current Gate / LOCAL Engine",
+    "CURRENT_GATE_NO_CHASE": "No-Chase",
+    "SHORT_CONTINUATION_BASE": "SHORT Continuation Base",
+    "SHORT_CONTINUATION_30_12": "SHORT Continuation 30 / 1.2",
+    "SHORT_CONTINUATION_35_12": "SHORT Continuation 35 / 1.2",
+    "SHORT_MIXED_CONTINUATION": "SHORT Mixed Continuation",
+    "SHORT_OVERSOLD_BREAKDOWN": "SHORT Oversold Breakdown",
+    "SHORT_OVERSOLD_BREAKDOWN_EXTENDED": "SHORT Oversold Breakdown Extended",
+    "LONG_CONFIRMATION": "LONG Confirmation",
+    "LONG_MIXED_BREAKOUT_SIMPLE": "LONG Mixed Breakout",
+    "LONG_MIXED_BREAKOUT_RETEST": "LONG Mixed Breakout Retest",
+    "LONG_FILTER_B_VOLUME_12": "LONG Filter B · Volume ≥1.2",
+    "LONG_NO_CHASE_VOLUME_12": "LONG No-Chase + Volume ≥1.2",
+    "LONG_FILTER_C_ADX_30": "LONG Filter C · ADX ≥30",
+    "LONG_FILTER_E_VOLUME_ADX": "LONG Filter E · Volume + ADX",
+    "LONG_FILTER_H_ALL_THREE": "LONG Filter H · All three filters",
+    "CURRENT_GATE_PARTIAL_30_70": "Current Gate · 30% at 2R / 70% runner",
+    "LENS_TREND_ALIGNMENT": "Lens · Trend Alignment",
+    "LENS_MOMENTUM_VOLUME": "Lens · Momentum + Volume",
+    "LENS_PULLBACK_ENTRY": "Lens · EMA20 Pullback Zone",
+    "LENS_BREAKOUT_CONFIRMATION": "Lens · Breakout Confirmation",
+    "LENS_EXHAUSTION_GUARD": "Lens · Anti-Exhaustion",
+}
+LIVE_REFERENCE = {"CURRENT_GATE"}
+EXPERIMENTS = set(STRATEGY_NAMES) - LIVE_REFERENCE
+LENS_KEYS = {"LENS_TREND_ALIGNMENT","LENS_MOMENTUM_VOLUME","LENS_PULLBACK_ENTRY","LENS_BREAKOUT_CONFIRMATION","LENS_EXHAUSTION_GUARD"}
+
+def _paths():
+    root = Path.home() / "autotrading" / "strategies"
+    return root / "forward_paper.sqlite3", root / "forward_config.json"
+
+def _default_config():
+    return {
+        "initial_equity": 250.0,
+        "margin_pct": 3.0,
+        "leverage": 10.0,
+        "stop_atr": 1.8,
+        "post_tp_trail_atr": 1.5,
+        "max_stop_price_pct": 6.0,
+        "max_open_positions": 3,
+        "max_total_margin_pct": 9.0,
+        "max_hold_hours": 48.0,
+        "fee_rate": 0.00055,
+        "slippage": 0.00020,
+        "cooldown_minutes": 30,
+        "long_h_ema20_distance_pct": 2.5,
+        "partial_tp_fraction": 0.30,
+        "partial_tp_r": 2.0,
+        "enabled": {k: True for k in EXPERIMENTS},
+    }
+
+def load_config():
+    _, path = _paths()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    defaults = _default_config()
+    if not path.exists():
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(defaults, indent=2), encoding="utf-8")
+        tmp.replace(path)
+        return defaults
+    try:
+        user = json.loads(path.read_text(encoding="utf-8"))
+        cfg = defaults.copy()
+        cfg.update({k: user[k] for k in defaults if k != "enabled" and k in user})
+        enabled = defaults["enabled"].copy()
+        if isinstance(user.get("enabled"), dict):
+            for key in EXPERIMENTS:
+                if key in user["enabled"]:
+                    enabled[key] = bool(user["enabled"][key])
+        cfg["enabled"] = enabled
+        return cfg
+    except Exception:
+        return defaults
+
+def save_config(cfg):
+    _, path = _paths()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    safe = _default_config()
+    for key in safe:
+        if key != "enabled" and key in cfg:
+            safe[key] = cfg[key]
+    safe["enabled"].update({k: bool(v) for k, v in cfg.get("enabled", {}).items() if k in EXPERIMENTS})
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(safe, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    return safe
+
+def set_strategy_enabled(key: str, enabled: bool):
+    key = str(key or "").strip().upper()
+    if key not in EXPERIMENTS:
+        raise ValueError("Šios strategijos negalima perjungti per Forward PAPER.")
+    with LOCK:
+        cfg = load_config()
+        cfg["enabled"][key] = bool(enabled)
+        return save_config(cfg)
+
+def _db():
+    db_path, _ = _paths()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(db_path, timeout=15)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA synchronous=NORMAL")
+    _ensure_schema(con)
+    return con
+
+def _ensure_schema(con):
+    con.executescript("""
+    CREATE TABLE IF NOT EXISTS strategy_accounts(
+      strategy_key TEXT PRIMARY KEY, equity REAL NOT NULL, peak_equity REAL NOT NULL,
+      realized_pnl REAL NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS strategy_signals(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, strategy_key TEXT NOT NULL, symbol TEXT NOT NULL,
+      direction TEXT NOT NULL, candle_ts TEXT NOT NULL, price REAL NOT NULL,
+      status TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', position_id INTEGER,
+      rsi REAL, adx REAL, volume_ratio REAL, atr REAL, ema20_distance_pct REAL,
+      created_at TEXT NOT NULL,
+      UNIQUE(strategy_key,symbol,candle_ts)
+    );
+    CREATE TABLE IF NOT EXISTS strategy_positions(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, strategy_key TEXT NOT NULL, symbol TEXT NOT NULL,
+      direction TEXT NOT NULL, signal_ts TEXT NOT NULL, entry_ts TEXT NOT NULL,
+      entry_price REAL NOT NULL, qty REAL NOT NULL, margin REAL NOT NULL, leverage REAL NOT NULL,
+      entry_fee REAL NOT NULL, initial_stop REAL NOT NULL, stop REAL NOT NULL, target REAL,
+      tp_activated INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'OPEN',
+      exit_ts TEXT, exit_price REAL, exit_reason TEXT, exit_fee REAL, pnl_usdt REAL, roi_pct REAL,
+      highest_price REAL NOT NULL, lowest_price REAL NOT NULL, mfe_pct REAL NOT NULL DEFAULT 0,
+      mae_pct REAL NOT NULL DEFAULT 0, last_candle_ts TEXT NOT NULL,
+      UNIQUE(strategy_key,symbol,signal_ts)
+    );
+    CREATE INDEX IF NOT EXISTS idx_forward_positions_open
+      ON strategy_positions(strategy_key,status,symbol);
+    CREATE INDEX IF NOT EXISTS idx_forward_signals_key_ts
+      ON strategy_signals(strategy_key,candle_ts);
+    CREATE TABLE IF NOT EXISTS strategy_events(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, strategy_key TEXT NOT NULL, symbol TEXT NOT NULL,
+      position_id INTEGER, ts TEXT NOT NULL, event TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
+      price REAL
+    );
+    CREATE TABLE IF NOT EXISTS strategy_equity_marks(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, strategy_key TEXT NOT NULL, ts TEXT NOT NULL,
+      equity REAL NOT NULL, peak_equity REAL NOT NULL, drawdown_pct REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_equity_marks_key_ts ON strategy_equity_marks(strategy_key,ts);
+    CREATE TABLE IF NOT EXISTS market_history(
+      symbol TEXT NOT NULL, candle_ts TEXT NOT NULL, open REAL, high REAL, low REAL, close REAL,
+      ema20 REAL, ema50 REAL, atr REAL, resistance REAL, support REAL,
+      PRIMARY KEY(symbol,candle_ts)
+    );
+    CREATE TABLE IF NOT EXISTS signal_lens_reviews(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      symbol TEXT NOT NULL, candle_ts TEXT NOT NULL, direction TEXT NOT NULL,
+      lens_key TEXT NOT NULL, passed INTEGER NOT NULL, score REAL NOT NULL,
+      reason TEXT NOT NULL, checks_json TEXT NOT NULL, created_at TEXT NOT NULL,
+      UNIQUE(symbol,candle_ts,direction,lens_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_lens_reviews_key_ts
+      ON signal_lens_reviews(lens_key,candle_ts);
+    CREATE INDEX IF NOT EXISTS idx_market_history_symbol_ts ON market_history(symbol,candle_ts);
+    """)
+    # Idempotent schema migration: preserve all existing Forward PAPER data.
+    existing_cols = {row[1] for row in con.execute("PRAGMA table_info(strategy_positions)")}
+    migrations = {
+        "management_mode": "TEXT NOT NULL DEFAULT 'FULL_TRAIL'",
+        "initial_qty": "REAL",
+        "initial_margin": "REAL",
+        "partial_qty": "REAL NOT NULL DEFAULT 0",
+        "partial_net_pnl_usdt": "REAL NOT NULL DEFAULT 0",
+        "partial_exit_fee": "REAL NOT NULL DEFAULT 0",
+        "partial_exit_price": "REAL",
+        "partial_exit_ts": "TEXT",
+    }
+    for col, ddl in migrations.items():
+        if col not in existing_cols:
+            con.execute(f"ALTER TABLE strategy_positions ADD COLUMN {col} {ddl}")
+    con.execute("UPDATE strategy_positions SET initial_qty=qty WHERE initial_qty IS NULL")
+    con.execute("UPDATE strategy_positions SET initial_margin=margin WHERE initial_margin IS NULL")
+    now = datetime.now(timezone.utc).isoformat()
+    for key in STRATEGY_NAMES:
+        con.execute(
+            "INSERT OR IGNORE INTO strategy_accounts(strategy_key,equity,peak_equity,realized_pnl,updated_at) VALUES(?,?,?,?,?)",
+            (key, _default_config()["initial_equity"], _default_config()["initial_equity"], 0.0, now)
+        )
+        con.execute(
+            "INSERT INTO strategy_equity_marks(strategy_key,ts,equity,peak_equity,drawdown_pct) "
+            "SELECT ?,?,?,?,0 WHERE NOT EXISTS (SELECT 1 FROM strategy_equity_marks WHERE strategy_key=?)",
+            (key, now, _default_config()["initial_equity"], _default_config()["initial_equity"], key)
+        )
+    con.commit()
+
+def _num(value, default=None):
+    try:
+        result = float(value)
+        return result if math.isfinite(result) else default
+    except (TypeError, ValueError):
+        return default
+
+def _trend(mtf, tf):
+    try:
+        return str((mtf or {}).get(tf, {}).get("trend") or "UNKNOWN").upper()
+    except Exception:
+        return "UNKNOWN"
+
+def _strategy_flags(symbol, candle_ts, ohlc, f, mtf, base_action, base_gate_passed, con, cfg):
+    price = _num(ohlc.get("close"))
+    high = _num(ohlc.get("high"), price)
+    low = _num(ohlc.get("low"), price)
+    open_price = _num(ohlc.get("open"), price)
+    e20, e50 = _num(f.get("ema20")), _num(f.get("ema50"))
+    rsi, adx = _num(f.get("rsi")), _num(f.get("adx"))
+    vol, atr = _num(f.get("volume_ratio")), _num(f.get("atr"))
+    macd = _num(f.get("macd_hist"))
+    support, resistance = _num(f.get("support_20")), _num(f.get("resistance_20"))
+    if None in (price, high, low, open_price, e20, e50, rsi, adx, vol, atr) or price <= 0 or atr <= 0:
+        return {}, None
+    t1, t4 = _trend(mtf, "1h"), _trend(mtf, "4h")
+    dist_long_atr = (price - e20) / atr
+    dist_short_atr = (e20 - price) / atr
+    ema_bull = price > e20 and e20 > e50
+    ema_bear = price < e20 and e20 < e50
+    ema_distance_pct = abs(price - e20) / price * 100.0
+    candle_body_atr = abs(price - open_price) / atr
+    base_long = str(base_action).upper() == "BUY" and bool(base_gate_passed)
+    base_short = str(base_action).upper() == "SELL" and bool(base_gate_passed)
+    current_gate = base_long or base_short
+    base_direction = "LONG" if base_long else "SHORT" if base_short else None
+
+    flags = {key: False for key in STRATEGY_NAMES}
+    direction_by_key = {}
+    flags["CURRENT_GATE"] = current_gate
+    flags["CURRENT_GATE_PARTIAL_30_70"] = current_gate
+    if current_gate:
+        direction_by_key["CURRENT_GATE"] = base_direction
+        direction_by_key["CURRENT_GATE_PARTIAL_30_70"] = base_direction
+
+    if base_long or base_short:
+        if base_long:
+            flags["CURRENT_GATE_NO_CHASE"] = bool(0 <= dist_long_atr <= 1.5 and rsi <= 75)
+        else:
+            flags["CURRENT_GATE_NO_CHASE"] = bool(0 <= dist_short_atr <= 1.5 and rsi >= 20)
+        if flags["CURRENT_GATE_NO_CHASE"]:
+            direction_by_key["CURRENT_GATE_NO_CHASE"] = base_direction
+
+    if base_short or t1 == "BEARISH":
+        flags["SHORT_CONTINUATION_BASE"] = bool(t1 == "BEARISH" and t4 == "BEARISH" and adx >= 28 and vol >= 1.0 and ema_bear and 25 <= rsi <= 70 and 0 <= dist_short_atr <= 1.5)
+        flags["SHORT_CONTINUATION_30_12"] = bool(t1 == "BEARISH" and t4 == "BEARISH" and adx >= 30 and vol >= 1.2 and ema_bear and 25 <= rsi <= 70 and 0 <= dist_short_atr <= 1.5)
+        flags["SHORT_CONTINUATION_35_12"] = bool(t1 == "BEARISH" and t4 == "BEARISH" and adx >= 35 and vol >= 1.2 and ema_bear and 25 <= rsi <= 70 and 0 <= dist_short_atr <= 1.5)
+        support_break = support is not None and price <= support - 0.10 * atr
+        flags["SHORT_MIXED_CONTINUATION"] = bool(t1 == "BEARISH" and t4 == "MIXED" and adx >= 30 and vol >= 1.5 and ema_bear and 25 <= rsi <= 60 and 0 <= dist_short_atr <= 1.5 and support_break)
+        flags["SHORT_OVERSOLD_BREAKDOWN"] = bool(t1 == "BEARISH" and t4 == "BEARISH" and adx >= 35 and vol >= 1.2 and rsi < 25 and macd is not None and macd < 0 and support_break and ema_bear and 0 <= dist_short_atr <= 1.5)
+        flags["SHORT_OVERSOLD_BREAKDOWN_EXTENDED"] = bool(t1 == "BEARISH" and t4 == "BEARISH" and adx >= 35 and vol >= 1.2 and rsi < 25 and macd is not None and macd < 0 and support_break and ema_bear and 0 <= dist_short_atr <= 4.0)
+        for key in ("SHORT_CONTINUATION_BASE","SHORT_CONTINUATION_30_12","SHORT_CONTINUATION_35_12","SHORT_MIXED_CONTINUATION","SHORT_OVERSOLD_BREAKDOWN","SHORT_OVERSOLD_BREAKDOWN_EXTENDED"):
+            if flags[key]:
+                direction_by_key[key] = "SHORT"
+
+    if base_long or t1 == "BULLISH":
+        flags["LONG_CONFIRMATION"] = bool(t1 == "BULLISH" and t4 == "BULLISH" and adx >= 22 and vol >= 1.2 and 45 <= rsi <= 72 and ema_bull and 0 <= dist_long_atr <= 1.5)
+        breakout = resistance is not None and price >= resistance + 0.10 * atr
+        common_mixed = bool(t1 == "BULLISH" and t4 == "MIXED" and adx >= 22 and vol >= 1.2 and 50 <= rsi <= 72 and ema_bull and 0 <= dist_long_atr <= 1.5 and breakout)
+        flags["LONG_MIXED_BREAKOUT_SIMPLE"] = common_mixed
+        retest_ok = False
+        if common_mixed:
+            try:
+                hist = con.execute(
+                    "SELECT high,low,close FROM market_history WHERE symbol=? AND candle_ts>=? AND candle_ts<? ORDER BY candle_ts ASC",
+                    (symbol, (datetime.fromisoformat(candle_ts) - timedelta(minutes=90)).isoformat(), candle_ts)
+                ).fetchall()
+                prior_break = False
+                after_break_retest = False
+                for item in hist:
+                    if _num(item["close"], 0) >= resistance + 0.05 * atr:
+                        prior_break = True
+                    elif prior_break and _num(item["low"], price) <= resistance + 0.25 * atr and _num(item["high"], price) >= resistance - 0.25 * atr:
+                        after_break_retest = True
+                retest_ok = prior_break and after_break_retest
+            except Exception:
+                retest_ok = False
+        flags["LONG_MIXED_BREAKOUT_RETEST"] = bool(common_mixed and retest_ok)
+        for key in ("LONG_CONFIRMATION","LONG_MIXED_BREAKOUT_SIMPLE","LONG_MIXED_BREAKOUT_RETEST"):
+            if flags[key]:
+                direction_by_key[key] = "LONG"
+
+    if base_long:
+        flags["LONG_FILTER_B_VOLUME_12"] = bool(vol >= 1.2)
+        flags["LONG_NO_CHASE_VOLUME_12"] = bool(0 <= dist_long_atr <= 1.5 and rsi <= 75 and vol >= 1.2)
+        flags["LONG_FILTER_C_ADX_30"] = bool(adx >= 30)
+        flags["LONG_FILTER_E_VOLUME_ADX"] = bool(vol >= 1.2 and adx >= 30)
+        flags["LONG_FILTER_H_ALL_THREE"] = bool(vol >= 1.2 and adx >= 30 and price > e20 and ema_distance_pct <= float(cfg.get("long_h_ema20_distance_pct", 2.5)))
+        for key in ("LONG_FILTER_B_VOLUME_12","LONG_NO_CHASE_VOLUME_12","LONG_FILTER_C_ADX_30","LONG_FILTER_E_VOLUME_ADX","LONG_FILTER_H_ALL_THREE"):
+            if flags[key]:
+                direction_by_key[key] = "LONG"
+
+    # Multi-timeframe confirmation: 15m is the entry-timing layer; 1h and 4h
+    # provide directional/regime confirmation. All contexts are CLOSED candles
+    # as of the 15m reference close, so no future 1h/4h candle can leak in.
+    def classify(ctx):
+        trend = str((ctx or {}).get("trend") or "UNKNOWN").upper()
+        if trend not in ("BULLISH", "BEARISH", "MIXED"):
+            c = _num((ctx or {}).get("close")); a = _num((ctx or {}).get("ema20")); b = _num((ctx or {}).get("ema50")); m = _num((ctx or {}).get("macd_hist"))
+            if None not in (c, a, b, m):
+                trend = "BULLISH" if c > b and a > b and m > 0 else "BEARISH" if c < b and a < b and m < 0 else "MIXED"
+        return trend
+
+    def ema_aligned(ctx, direction):
+        c, a, b = (_num((ctx or {}).get(k)) for k in ("close", "ema20", "ema50"))
+        if None in (c, a, b):
+            return False
+        return (c > a > b) if direction == "LONG" else (c < a < b)
+
+    def macd_aligned(ctx, direction):
+        value = _num((ctx or {}).get("macd_hist"))
+        return value is not None and (value > 0 if direction == "LONG" else value < 0)
+
+    def metric(ctx, key):
+        return _num((ctx or {}).get(key))
+
+    tf15 = {
+        "close": price, "ema20": e20, "ema50": e50, "rsi": rsi, "adx": adx,
+        "macd_hist": macd, "atr": atr, "volume_ratio": vol,
+        "support_20": support, "resistance_20": resistance,
+    }
+    tf15["trend"] = classify(tf15)
+    tf_context = {"15m": tf15}
+    for tf in ("1h", "4h"):
+        src = dict((mtf or {}).get(tf) or {})
+        src["trend"] = classify(src)
+        tf_context[tf] = src
+    t15, t1, t4 = (tf_context[tf]["trend"] for tf in ("15m", "1h", "4h"))
+
+    # Persist a compact, identical 15m/1h/4h summary on every LONG/SHORT review.
+    tf_summary = {}
+    for tf, ctx in tf_context.items():
+        tf_summary[tf] = {
+            "trend": str(ctx.get("trend") or "UNKNOWN"),
+            "close": metric(ctx, "close"), "ema20": metric(ctx, "ema20"),
+            "ema50": metric(ctx, "ema50"), "rsi": metric(ctx, "rsi"),
+            "adx": metric(ctx, "adx"), "macd_hist": metric(ctx, "macd_hist"),
+            "volume_ratio": metric(ctx, "volume_ratio"),
+        }
+
+    lens_reviews = []
+    for direction in ("LONG", "SHORT"):
+        desired = "BULLISH" if direction == "LONG" else "BEARISH"
+        is_long = direction == "LONG"
+        ema15_ok = ema_aligned(tf_context["15m"], direction)
+        ema1_ok = ema_aligned(tf_context["1h"], direction)
+        ema4_ok = ema_aligned(tf_context["4h"], direction)
+        macd15_ok = macd_aligned(tf_context["15m"], direction)
+        macd1_ok = macd_aligned(tf_context["1h"], direction)
+        macd4_ok = macd_aligned(tf_context["4h"], direction)
+        t15_ok, t1_ok, t4_ok = (tf_context[tf]["trend"] == desired for tf in ("15m", "1h", "4h"))
+        rsi15 = metric(tf_context["15m"], "rsi")
+        rsi1 = metric(tf_context["1h"], "rsi")
+        adx15 = metric(tf_context["15m"], "adx")
+        adx1 = metric(tf_context["1h"], "adx")
+        vol15 = metric(tf_context["15m"], "volume_ratio")
+        vol1 = metric(tf_context["1h"], "volume_ratio")
+        dist_atr = dist_long_atr if is_long else dist_short_atr
+        rsi_band = (rsi15 is not None and (45 <= rsi15 <= 70 if is_long else 30 <= rsi15 <= 55))
+        rsi1_band = (rsi1 is not None and (40 <= rsi1 <= 75 if is_long else 25 <= rsi1 <= 60))
+        structure_break = (resistance is not None and price >= resistance + 0.10 * atr) if is_long else (support is not None and price <= support - 0.10 * atr)
+        no_chase = 0.0 <= dist_atr <= 1.5
+        pullback = 0.0 <= dist_atr <= 0.8
+        candle_ok = candle_body_atr <= 1.5
+        adx15_20 = adx15 is not None and adx15 >= 20
+        adx15_22 = adx15 is not None and adx15 >= 22
+        adx15_30 = adx15 is not None and adx15 >= 30
+        adx1_18 = adx1 is not None and adx1 >= 18
+        adx1_20 = adx1 is not None and adx1 >= 20
+        vol15_08 = vol15 is not None and vol15 >= 0.8
+        vol15_12 = vol15 is not None and vol15 >= 1.2
+        vol1_08 = vol1 is not None and vol1 >= 0.8
+
+        checks = {
+            "trend_15m": (t15_ok, f"15m={t15}; reikia {desired}"),
+            "trend_1h": (t1_ok, f"1h={t1}; reikia {desired}"),
+            "trend_4h": (t4_ok, f"4h={t4}; reikia {desired}"),
+            "trend_4h_allowed": (t4_ok or t4 == "MIXED", f"4h={t4}; leidžiama kryptis arba MIXED"),
+            "ema_15m": (ema15_ok, f"15m EMA20/50 {('suderintos' if ema15_ok else 'nesuderintos')} {direction}"),
+            "ema_1h": (ema1_ok, f"1h EMA20/50 {('suderintos' if ema1_ok else 'nesuderintos')} {direction}"),
+            "ema_4h": (ema4_ok, f"4h EMA20/50 {('suderintos' if ema4_ok else 'nesuderintos')} {direction}"),
+            "macd_15m": (macd15_ok, f"15m MACD {metric(tf_context['15m'], 'macd_hist')}; reikia {'+' if is_long else '-'}"),
+            "macd_1h": (macd1_ok, f"1h MACD {metric(tf_context['1h'], 'macd_hist')}; reikia {'+' if is_long else '-'}"),
+            "macd_4h": (macd4_ok, f"4h MACD {metric(tf_context['4h'], 'macd_hist')}; reikia {'+' if is_long else '-'}"),
+            "adx_15m_20": (adx15_20, f"15m ADX {adx15 if adx15 is not None else 'nėra'}; riba 20"),
+            "adx_15m_22": (adx15_22, f"15m ADX {adx15 if adx15 is not None else 'nėra'}; riba 22"),
+            "adx_15m_30": (adx15_30, f"15m ADX {adx15 if adx15 is not None else 'nėra'}; riba 30"),
+            "adx_1h_18": (adx1_18, f"1h ADX {adx1 if adx1 is not None else 'nėra'}; riba 18"),
+            "adx_1h_20": (adx1_20, f"1h ADX {adx1 if adx1 is not None else 'nėra'}; riba 20"),
+            "volume_15m_08": (vol15_08, f"15m Volume {vol15 if vol15 is not None else 'nėra'}x; riba 0.8x"),
+            "volume_15m_12": (vol15_12, f"15m Volume {vol15 if vol15 is not None else 'nėra'}x; riba 1.2x"),
+            "volume_1h_08": (vol1_08, f"1h Volume {vol1 if vol1 is not None else 'nėra'}x; riba 0.8x"),
+            "rsi_15m": (rsi_band, f"15m RSI {rsi15 if rsi15 is not None else 'nėra'}; juosta {'45–70' if is_long else '30–55'}"),
+            "rsi_1h": (rsi1_band, f"1h RSI {rsi1 if rsi1 is not None else 'nėra'}; juosta {'40–75' if is_long else '25–60'}"),
+            "pullback_15m": (pullback, f"15m atstumas nuo EMA20 {dist_atr:.2f} ATR; reikia 0–0.8"),
+            "not_overextended_15m": (no_chase, f"15m atstumas nuo EMA20 {dist_atr:.2f} ATR; maks. 1.5"),
+            "breakout_15m": (structure_break, f"15m {'Resistance' if is_long else 'Support'} {'pramuštas' if structure_break else 'nepramuštas'} 0.10 ATR"),
+            "candle_size_15m": (candle_ok, f"15m žvakės kūnas {candle_body_atr:.2f} ATR; maks. 1.5"),
+        }
+
+        trend_all = t15_ok and t1_ok and t4_ok
+        ema_all = ema15_ok and ema1_ok and ema4_ok
+        macd_all = macd15_ok and macd1_ok and macd4_ok
+        lens_conditions = {
+            "LENS_TREND_ALIGNMENT": (
+                trend_all and ema_all and macd_all and adx15_22 and adx1_18 and rsi_band and rsi1_band,
+                ["15m/1h/4h kryptys sutampa", "EMA20/50 visuose TF", "MACD visuose TF", "15m ADX ≥22", "1h ADX ≥18", "RSI 15m + 1h"],
+                ["trend_15m", "trend_1h", "trend_4h", "ema_15m", "ema_1h", "ema_4h", "macd_15m", "macd_1h", "macd_4h", "adx_15m_22", "adx_1h_18", "rsi_15m", "rsi_1h"]),
+            "LENS_MOMENTUM_VOLUME": (
+                trend_all and ema_all and macd_all and adx15_30 and adx1_20 and vol15_12 and vol1_08 and rsi_band,
+                ["15m/1h/4h kryptys sutampa", "EMA + MACD visuose TF", "15m ADX ≥30", "1h ADX ≥20", "15m Volume ≥1.2×", "1h Volume ≥0.8×", "15m RSI"],
+                ["trend_15m", "trend_1h", "trend_4h", "ema_15m", "ema_1h", "ema_4h", "macd_15m", "macd_1h", "macd_4h", "adx_15m_30", "adx_1h_20", "volume_15m_12", "volume_1h_08", "rsi_15m"]),
+            "LENS_PULLBACK_ENTRY": (
+                t1_ok and t4_ok and ema1_ok and ema4_ok and macd1_ok and macd4_ok and adx15_20 and adx1_18 and vol15_08 and pullback and rsi_band and rsi1_band,
+                ["1h/4h kryptys ir struktūra", "15m pullback prie EMA20", "15m/1h ADX", "15m Volume ≥0.8×", "RSI 15m + 1h"],
+                ["trend_1h", "trend_4h", "ema_1h", "ema_4h", "macd_1h", "macd_4h", "pullback_15m", "adx_15m_20", "adx_1h_18", "volume_15m_08", "rsi_15m", "rsi_1h"]),
+            "LENS_BREAKOUT_CONFIRMATION": (
+                t15_ok and t1_ok and (t4_ok or t4 == "MIXED") and ema15_ok and ema1_ok and macd15_ok and macd1_ok and adx15_22 and adx1_18 and vol15_12 and vol1_08 and structure_break,
+                ["15m/1h kryptys", "4h sutampa arba MIXED", "15m/1h EMA + MACD", "15m pramušimas", "15m/1h ADX", "15m Volume ≥1.2×"],
+                ["trend_15m", "trend_1h", "trend_4h_allowed", "ema_15m", "ema_1h", "macd_15m", "macd_1h", "breakout_15m", "adx_15m_22", "adx_1h_18", "volume_15m_12", "volume_1h_08"]),
+            "LENS_EXHAUSTION_GUARD": (
+                t1_ok and t4_ok and ema15_ok and ema1_ok and ema4_ok and macd15_ok and macd1_ok and adx15_20 and adx1_18 and vol15_08 and no_chase and rsi_band and rsi1_band and candle_ok,
+                ["1h/4h kryptys", "15m/1h/4h EMA", "15m/1h MACD", "15m nepertempta", "RSI 15m + 1h", "15m žvakė ≤1.5 ATR"],
+                ["trend_1h", "trend_4h", "ema_15m", "ema_1h", "ema_4h", "macd_15m", "macd_1h", "not_overextended_15m", "rsi_15m", "rsi_1h", "candle_size_15m", "adx_15m_20", "adx_1h_18", "volume_15m_08"]),
+        }
+        for lens_key, (passed, label_rules, check_keys) in lens_conditions.items():
+            lens_checks = [checks[k] for k in check_keys]
+            passed_count = sum(1 for ok, _ in lens_checks if ok)
+            score = round(passed_count / max(1, len(lens_checks)) * 100.0, 1)
+            blockers = [msg for ok, msg in lens_checks if not ok]
+            reason_text = ("Praėjo: " + "; ".join(label_rules)) if passed else "; ".join(blockers)
+            if passed:
+                flags[lens_key] = True
+                direction_by_key[lens_key] = direction
+            lens_reviews.append({
+                "symbol": symbol, "candle_ts": candle_ts, "direction": direction,
+                "lens_key": lens_key, "passed": bool(passed), "score": score,
+                "reason": reason_text or "Filtrai nepatvirtinti.",
+                "checks": {k: bool(checks[k][0]) for k in check_keys},
+                "metrics": {
+                    "rsi": rsi, "adx": adx, "volume_ratio": vol,
+                    "ema20_distance_atr": round(dist_atr, 4),
+                    "candle_body_atr": round(candle_body_atr, 4),
+                    "trend_15m": t15, "trend_1h": t1, "trend_4h": t4,
+                    "price": price, "timeframes": tf_summary,
+                }
+            })
+
+    metrics = {
+        "price": price, "high": high, "low": low, "ema20": e20, "ema50": e50,
+        "rsi": rsi, "adx": adx, "volume_ratio": vol, "atr": atr,
+        "macd_hist": macd, "support": support, "resistance": resistance,
+        "ema20_distance_pct": ema_distance_pct, "candle_body_atr": candle_body_atr,
+        "direction_by_key": direction_by_key, "lens_reviews": lens_reviews,
+        "timeframes": tf_summary,
+    }
+    return flags, metrics
+
+
+def preview_signal_lenses(symbol: str, candle_ts: str, ohlc: dict, features: dict, mtf: dict | None = None):
+    """Return current confirmation outcomes for AI context without persisting or opening trades."""
+    symbol = str(symbol or "").upper()
+    candle_ts = datetime.fromisoformat(str(candle_ts).replace("Z", "+00:00")).astimezone(timezone.utc).isoformat()
+    clean_ohlc = {k: float(ohlc[k]) for k in ("open", "high", "low", "close")}
+    clean_features = {k: float(v) for k, v in (features or {}).items() if v is not None}
+    # LENS confirmation rules are candle/indicator based; they do not need
+    # portfolio state or persisted strategy state. An in-memory read context lets
+    # each market worker evaluate its own packet without contending on SQLite.
+    cfg = _default_config()
+    con = sqlite3.connect(":memory:")
+    con.row_factory = sqlite3.Row
+    try:
+        _, metrics = _strategy_flags(symbol, candle_ts, clean_ohlc, clean_features,
+                                     mtf or {}, "HOLD", False, con, cfg)
+        return list((metrics or {}).get("lens_reviews", []))
+    finally:
+        con.close()
+
+
+def _record_lens_reviews(con, reviews, created_at):
+    inserted = 0
+    for item in reviews or []:
+        cur = con.execute(
+            """INSERT OR IGNORE INTO signal_lens_reviews
+            (symbol,candle_ts,direction,lens_key,passed,score,reason,checks_json,created_at)
+            VALUES(?,?,?,?,?,?,?,?,?)""",
+            (item["symbol"], item["candle_ts"], item["direction"], item["lens_key"],
+             int(bool(item["passed"])), float(item["score"]), str(item["reason"])[:1000],
+             json.dumps({"checks": item["checks"], "metrics": item["metrics"]},
+                        ensure_ascii=False, separators=(",", ":")), created_at)
+        )
+        inserted += max(0, cur.rowcount)
+    return inserted
+
+
+def _account(con, key):
+    return con.execute("SELECT * FROM strategy_accounts WHERE strategy_key=?", (key,)).fetchone()
+
+def _account_update_equity(con, key, delta, now):
+    row = _account(con, key)
+    eq = float(row["equity"]) + float(delta)
+    peak = max(float(row["peak_equity"]), eq)
+    drawdown = max(0.0, (peak - eq) / peak * 100.0) if peak > 0 else 0.0
+    con.execute("UPDATE strategy_accounts SET equity=?,peak_equity=?,realized_pnl=realized_pnl+?,updated_at=? WHERE strategy_key=?",
+                (eq, peak, float(delta), now, key))
+    con.execute(
+        "INSERT INTO strategy_equity_marks(strategy_key,ts,equity,peak_equity,drawdown_pct) VALUES(?,?,?,?,?)",
+        (key, now, eq, peak, drawdown)
+    )
+
+def _event(con, key, symbol, position_id, ts, event, detail="", price=None):
+    con.execute(
+        "INSERT INTO strategy_events(strategy_key,symbol,position_id,ts,event,detail,price) VALUES(?,?,?,?,?,?,?)",
+        (key, symbol, position_id, ts, event, str(detail)[:500], price)
+    )
+
+def _close_position(con, pos, ts, trigger_price, reason, cfg):
+    direction = str(pos["direction"]).upper()
+    sign = 1.0 if direction == "LONG" else -1.0
+    slip = float(cfg["slippage"])
+    exit_fill = float(trigger_price) * (1.0 - slip if sign > 0 else 1.0 + slip)
+    qty = float(pos["qty"])
+    exit_fee = qty * exit_fill * float(cfg["fee_rate"])
+    gross = sign * qty * (exit_fill - float(pos["entry_price"]))
+    remaining_net = gross - float(pos["entry_fee"]) - exit_fee
+    prior_partial_net = float(pos["partial_net_pnl_usdt"] or 0.0)
+    net = prior_partial_net + remaining_net
+    total_exit_fee = float(pos["partial_exit_fee"] or 0.0) + exit_fee
+    initial_margin = float(pos["initial_margin"] or pos["margin"])
+    roi = net / initial_margin * 100.0 if initial_margin > 0 else None
+    con.execute(
+        """UPDATE strategy_positions SET status='CLOSED',exit_ts=?,exit_price=?,exit_reason=?,
+        exit_fee=?,pnl_usdt=?,roi_pct=? WHERE id=?""",
+        (ts, exit_fill, reason, total_exit_fee, net, roi, pos["id"])
+    )
+    # The entry fee was debited at open; each exit credits gross less its exit fee.
+    # Partial realized P/L was already credited at its partial exit and is not credited twice.
+    _account_update_equity(con, pos["strategy_key"], gross - exit_fee, ts)
+    partial_text = ""
+    if float(pos["partial_qty"] or 0.0) > 0:
+        partial_text = f"; partial qty {float(pos['partial_qty']):.8f}; partial net {prior_partial_net:+.4f}"
+    _event(con, pos["strategy_key"], pos["symbol"], pos["id"], ts, "CLOSED",
+           f"{reason}; total net P/L {net:+.4f} USDT; ROI {roi:+.2f}%{partial_text}" if roi is not None else reason,
+           exit_fill)
+    con.execute("UPDATE strategy_signals SET status=?,reason=? WHERE position_id=?",
+                (reason, f"Closed: {reason}; total net P/L {net:+.4f} USDT", pos["id"]))
+    return net
+
+
+def _manage_open_positions(con, symbol, candle_ts, ohlc, atr, cfg):
+    ts_dt = datetime.fromisoformat(candle_ts)
+    rows = con.execute(
+        "SELECT * FROM strategy_positions WHERE symbol=? AND status='OPEN' ORDER BY strategy_key",
+        (symbol,)
+    ).fetchall()
+    for pos in rows:
+        direction = str(pos["direction"]).upper()
+        sign = 1 if direction == "LONG" else -1
+        high, low, close = float(ohlc["high"]), float(ohlc["low"]), float(ohlc["close"])
+        entry = float(pos["entry_price"])
+        stop = float(pos["stop"])
+        target = _num(pos["target"])
+        favorable = (high - entry) / entry * 100.0 if sign > 0 else (entry - low) / entry * 100.0
+        adverse = (entry - low) / entry * 100.0 if sign > 0 else (high - entry) / entry * 100.0
+        mfe = max(float(pos["mfe_pct"] or 0), favorable)
+        mae = max(float(pos["mae_pct"] or 0), adverse)
+        con.execute("UPDATE strategy_positions SET highest_price=?,lowest_price=?,mfe_pct=?,mae_pct=?,last_candle_ts=? WHERE id=?",
+                    (max(float(pos["highest_price"]), high), min(float(pos["lowest_price"]), low), mfe, mae, candle_ts, pos["id"]))
+        # Conservative OHLC policy: if the same candle touches the active stop and target,
+        # assume the stop happened first (no optimistic intrabar path inference).
+        stop_hit = (low <= stop) if sign > 0 else (high >= stop)
+        target_hit = False if int(pos["tp_activated"] or 0) else (
+            (target is not None and high >= target) if sign > 0 else (target is not None and low <= target)
+        )
+        if stop_hit:
+            reason = "TRAILING_STOP" if int(pos["tp_activated"] or 0) else "HARD_STOP"
+            current = con.execute("SELECT * FROM strategy_positions WHERE id=?", (pos["id"],)).fetchone()
+            _close_position(con, current, candle_ts, stop, reason, cfg)
+            continue
+        if target_hit:
+            qty = float(pos["qty"])
+            entry_fee = float(pos["entry_fee"])
+            fee_rate = float(cfg["fee_rate"])
+            slip = float(cfg["slippage"])
+            # 15m OHLC cannot reveal whether target or the newly activated BE
+            # was touched first inside the same candle. Use BE-first (conservative).
+            if sign > 0:
+                pre_be_stop = (entry + entry_fee / qty) / ((1.0 - slip) * (1.0 - fee_rate))
+                be_touched_same_candle = low <= pre_be_stop
+            else:
+                pre_be_stop = (entry - entry_fee / qty) / ((1.0 + slip) * (1.0 + fee_rate))
+                be_touched_same_candle = high >= pre_be_stop
+            if be_touched_same_candle:
+                current = con.execute("SELECT * FROM strategy_positions WHERE id=?", (pos["id"],)).fetchone()
+                _close_position(con, current, candle_ts, pre_be_stop, "TP_BE_SAME_BAR_AMBIGUOUS", cfg)
+                continue
+            mode = str(pos["management_mode"] or "FULL_TRAIL").upper()
+            if mode == "PARTIAL_30_70" and float(pos["partial_qty"] or 0.0) <= 0.0:
+                fraction = max(0.05, min(0.90, float(cfg.get("partial_tp_fraction", 0.30))))
+                part_qty = qty * fraction
+                partial_fill = float(target) * (1.0 - slip if sign > 0 else 1.0 + slip)
+                partial_gross = sign * part_qty * (partial_fill - entry)
+                partial_exit_fee = part_qty * partial_fill * fee_rate
+                allocated_entry_fee = entry_fee * fraction
+                partial_net = partial_gross - allocated_entry_fee - partial_exit_fee
+                remaining_qty = qty - part_qty
+                remaining_entry_fee = max(0.0, entry_fee - allocated_entry_fee)
+                remaining_margin = float(pos["margin"]) * (1.0 - fraction)
+                if remaining_qty <= 0:
+                    current = con.execute("SELECT * FROM strategy_positions WHERE id=?", (pos["id"],)).fetchone()
+                    _close_position(con, current, candle_ts, float(target), "PARTIAL_TARGET_FULLY_CLOSED", cfg)
+                    continue
+                # Fee-adjusted breakeven is calculated for the remaining 70% only.
+                if sign > 0:
+                    be_stop = (entry + remaining_entry_fee / remaining_qty) / ((1.0 - slip) * (1.0 - fee_rate))
+                    be_stop = max(stop, be_stop)
+                else:
+                    be_stop = (entry - remaining_entry_fee / remaining_qty) / ((1.0 + slip) * (1.0 + fee_rate))
+                    be_stop = min(stop, be_stop)
+                con.execute(
+                    """UPDATE strategy_positions SET qty=?,entry_fee=?,margin=?,partial_qty=partial_qty+?,
+                    partial_net_pnl_usdt=partial_net_pnl_usdt+?,partial_exit_fee=partial_exit_fee+?,
+                    partial_exit_price=?,partial_exit_ts=?,tp_activated=1,stop=?,target=NULL
+                    WHERE id=?""",
+                    (remaining_qty, remaining_entry_fee, remaining_margin, part_qty, partial_net,
+                     partial_exit_fee, partial_fill, candle_ts, be_stop, pos["id"])
+                )
+                # Entry fee already charged at open; credit only realized gross less partial exit fee.
+                _account_update_equity(con, pos["strategy_key"], partial_gross - partial_exit_fee, candle_ts)
+                _event(con, pos["strategy_key"], symbol, pos["id"], candle_ts, "PARTIAL_TP_30",
+                       f"At {float(cfg.get('partial_tp_r',2.0)):.1f}R closed {fraction*100:.0f}% ({part_qty:.8f}); remaining {(1-fraction)*100:.0f}% moved to fee-adjusted BE then {cfg['post_tp_trail_atr']:.2f} ATR trailing. Partial net {partial_net:+.4f} USDT.",
+                       partial_fill)
+                continue
+            # 100% trailing control: preserve the entire virtual position after 2R.
+            if sign > 0:
+                be_stop = (entry + entry_fee / qty) / ((1.0 - slip) * (1.0 - fee_rate))
+                be_stop = max(stop, be_stop)
+            else:
+                be_stop = (entry - entry_fee / qty) / ((1.0 + slip) * (1.0 + fee_rate))
+                be_stop = min(stop, be_stop)
+            con.execute("UPDATE strategy_positions SET tp_activated=1,stop=?,target=NULL WHERE id=?",
+                        (be_stop, pos["id"]))
+            _event(con, pos["strategy_key"], symbol, pos["id"], candle_ts, "TP_ACTIVATED",
+                   "2R target reached; stop moved to fee-adjusted breakeven; whole virtual position remains open.", close)
+            continue
+        if int(pos["tp_activated"] or 0):
+            atr_now = max(float(atr), 0.0)
+            proposed = close - sign * float(cfg["post_tp_trail_atr"]) * atr_now
+            new_stop = max(stop, proposed) if sign > 0 else min(stop, proposed)
+            tighter = new_stop > stop + abs(stop)*1e-10 if sign > 0 else new_stop < stop - abs(stop)*1e-10
+            if tighter:
+                con.execute("UPDATE strategy_positions SET stop=? WHERE id=?", (new_stop, pos["id"]))
+                _event(con, pos["strategy_key"], symbol, pos["id"], candle_ts, "TRAIL_TIGHTENED",
+                       f"Trailing stop tightened to {new_stop:.10f} ({cfg['post_tp_trail_atr']:.2f} ATR).", new_stop)
+        try:
+            age_hours = (ts_dt - datetime.fromisoformat(pos["entry_ts"])).total_seconds() / 3600.0
+        except Exception:
+            age_hours = 0.0
+        if age_hours >= float(cfg["max_hold_hours"]):
+            current = con.execute("SELECT * FROM strategy_positions WHERE id=?", (pos["id"],)).fetchone()
+            _close_position(con, current, candle_ts, close, "TIME_STOP", cfg)
+
+
+def _record_signal(con, key, symbol, direction, candle_ts, px, metrics, status, reason, cfg):
+    try:
+        account = _account(con, key)
+        equity = max(0.0, float(account["equity"]))
+        if status == "CANDIDATE":
+            open_rows = con.execute("SELECT COUNT(*) n,COALESCE(SUM(margin),0) used FROM strategy_positions WHERE strategy_key=? AND status='OPEN'",
+                                    (key,)).fetchone()
+            if int(open_rows["n"]) >= int(cfg["max_open_positions"]):
+                status, reason = "SKIPPED", "Strategy virtual portfolio reached max open positions."
+            elif float(open_rows["used"]) >= equity * float(cfg["max_total_margin_pct"]) / 100.0:
+                status, reason = "SKIPPED", "Strategy virtual portfolio reached max total MARGIN."
+            else:
+                margin = equity * float(cfg["margin_pct"]) / 100.0
+                available = max(0.0, equity * float(cfg["max_total_margin_pct"]) / 100.0 - float(open_rows["used"]))
+                margin = min(margin, available)
+                if margin <= 0:
+                    status, reason = "SKIPPED", "No virtual margin available."
+                else:
+                    stop_move = float(cfg["stop_atr"]) * float(metrics["atr"])
+                    stop_pct = stop_move / float(px) * 100.0
+                    if stop_pct > float(cfg["max_stop_price_pct"]):
+                        status, reason = "WIDE_STOP", f"Modeled {cfg['stop_atr']:.1f} ATR stop is {stop_pct:.2f}% of price; exceeds {cfg['max_stop_price_pct']:.2f}% PAPER guard."
+                    else:
+                        sign = 1 if direction == "LONG" else -1
+                        slip = float(cfg["slippage"])
+                        entry = float(px) * (1 + slip if sign > 0 else 1 - slip)
+                        notional = margin * float(cfg["leverage"])
+                        qty = notional / entry
+                        fee = qty * entry * float(cfg["fee_rate"])
+                        stop = entry - sign * stop_move
+                        target = entry + sign * (2.0 * stop_move)
+                        management_mode = "PARTIAL_30_70" if key == "CURRENT_GATE_PARTIAL_30_70" else "FULL_TRAIL"
+                        con.execute(
+                            """INSERT INTO strategy_positions(strategy_key,symbol,direction,signal_ts,entry_ts,
+                            entry_price,qty,margin,leverage,entry_fee,initial_stop,stop,target,tp_activated,status,
+                            highest_price,lowest_price,mfe_pct,mae_pct,last_candle_ts,management_mode,initial_qty,initial_margin)
+                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,'OPEN',?,?,0,0,?,?,?,?)""",
+                            (key,symbol,direction,candle_ts,candle_ts,entry,qty,margin,cfg["leverage"],fee,stop,stop,target,
+                             entry,entry,candle_ts,management_mode,qty,margin)
+                        )
+                        pos_id = con.execute("SELECT last_insert_rowid()").fetchone()[0]
+                        # Entry fee is paid immediately from that strategy's virtual equity.
+                        _account_update_equity(con, key, -fee, candle_ts)
+                        _event(con, key, symbol, pos_id, candle_ts, "OPENED",
+                               f"{direction}; MARGIN {margin:.2f} USDT; nominal {notional:.2f}; {cfg['leverage']:.1f}x; stop {stop_pct:.2f}% price.",
+                               entry)
+                        return status, reason, int(pos_id)
+        return status, reason, None
+    except sqlite3.IntegrityError:
+        return "DUPLICATE", "This strategy already processed this symbol/candle.", None
+
+def _update_history(con, symbol, candle_ts, ohlc, metrics):
+    con.execute(
+        """INSERT OR REPLACE INTO market_history(symbol,candle_ts,open,high,low,close,ema20,ema50,atr,resistance,support)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+        (symbol,candle_ts,ohlc["open"],ohlc["high"],ohlc["low"],ohlc["close"],
+         metrics["ema20"],metrics["ema50"],metrics["atr"],metrics.get("resistance"),metrics.get("support"))
+    )
+    # Keep a rolling 48-hour/200 candle window per symbol for retest diagnostics.
+    cutoff = (datetime.fromisoformat(candle_ts) - timedelta(hours=48)).isoformat()
+    con.execute("DELETE FROM market_history WHERE symbol=? AND candle_ts<?", (symbol, cutoff))
+
+def process_candle(symbol: str, candle_ts: str, ohlc: dict, features: dict,
+                   mtf: dict | None, base_action: str, base_gate_passed: bool,
+                   base_gate_reason: str = ""):
+    """Observe one newly closed 15m candle; isolate errors from the live trading engine."""
+    cfg = load_config()
+    symbol = str(symbol).upper()
+    candle_ts = datetime.fromisoformat(str(candle_ts).replace("Z","+00:00")).astimezone(timezone.utc).isoformat()
+    ohlc = {k: float(ohlc[k]) for k in ("open","high","low","close")}
+    with LOCK:
+        con = _db()
+        try:
+            exists = con.execute("SELECT 1 FROM market_history WHERE symbol=? AND candle_ts=?", (symbol,candle_ts)).fetchone()
+            if exists:
+                return {"duplicate": True, "signals": 0}
+            flags, metrics = _strategy_flags(symbol,candle_ts,ohlc,features,mtf or {},base_action,base_gate_passed,con,cfg)
+            if not flags or metrics is None:
+                return {"duplicate": False, "signals": 0, "reason": "missing indicators"}
+            review_ts = datetime.now(timezone.utc).isoformat()
+            # Persist all ten LONG/SHORT confirmation outcomes for every newly
+            # observed symbol candle, including full REJECT sets. This makes the
+            # analysis meaningful across the entire selected market universe.
+            lens_packet = metrics.get("lens_reviews", [])
+            reviews_added = _record_lens_reviews(con, lens_packet, review_ts)
+            _manage_open_positions(con,symbol,candle_ts,ohlc,metrics["atr"],cfg)
+            _update_history(con,symbol,candle_ts,ohlc,metrics)
+            added = 0
+            for key, eligible in flags.items():
+                if not eligible:
+                    continue
+                if key != "CURRENT_GATE" and key in EXPERIMENTS and not cfg["enabled"].get(key, True):
+                    continue
+                direction = metrics.get("direction_by_key", {}).get(key)
+                if direction not in ("LONG", "SHORT"):
+                    direction = "LONG" if key.startswith("LONG") or (key in {"CURRENT_GATE", "CURRENT_GATE_PARTIAL_30_70", "CURRENT_GATE_NO_CHASE"} and str(base_action).upper()=="BUY") else "SHORT"
+                cooldown = con.execute(
+                    "SELECT exit_ts FROM strategy_positions WHERE strategy_key=? AND symbol=? AND status='CLOSED' ORDER BY exit_ts DESC LIMIT 1",
+                    (key,symbol)
+                ).fetchone()
+                if cooldown and cooldown["exit_ts"]:
+                    try:
+                        if datetime.fromisoformat(candle_ts)-datetime.fromisoformat(cooldown["exit_ts"]) < timedelta(minutes=int(cfg["cooldown_minutes"])):
+                            status, reason, pos_id = "SKIPPED", "Post-exit cooldown is active for this strategy/symbol.", None
+                        else:
+                            status, reason, pos_id = "CANDIDATE", "Filter conditions passed.", None
+                    except Exception:
+                        status, reason, pos_id = "CANDIDATE", "Filter conditions passed.", None
+                else:
+                    status, reason, pos_id = "CANDIDATE", "Filter conditions passed.", None
+                # Do not open a second virtual position for the same symbol in one strategy.
+                existing = con.execute("SELECT 1 FROM strategy_positions WHERE strategy_key=? AND symbol=? AND status='OPEN'",
+                                        (key,symbol)).fetchone()
+                if existing:
+                    status, reason, pos_id = "SKIPPED", "This strategy already has an open virtual position for this symbol.", None
+                if status == "CANDIDATE":
+                    status, reason, pos_id = _record_signal(con,key,symbol,direction,candle_ts,metrics["price"],metrics,status,reason,cfg)
+                cur = con.execute(
+                    """INSERT OR IGNORE INTO strategy_signals(strategy_key,symbol,direction,candle_ts,price,status,reason,position_id,
+                    rsi,adx,volume_ratio,atr,ema20_distance_pct,created_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (key,symbol,direction,candle_ts,metrics["price"],status,reason,pos_id,metrics["rsi"],metrics["adx"],
+                     metrics["volume_ratio"],metrics["atr"],metrics["ema20_distance_pct"],datetime.now(timezone.utc).isoformat())
+                )
+                if cur.rowcount:
+                    added += 1
+            con.commit()
+            return {"duplicate": False, "signals": added, "lens_reviews": reviews_added}
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+
+def toggle_strategy(key: str, enabled: bool):
+    return set_strategy_enabled(key, enabled)
+
+def dashboard_data():
+    cfg = load_config()
+    with LOCK:
+        con = _db()
+        try:
+            result = []
+            for key, name in STRATEGY_NAMES.items():
+                account = _account(con,key)
+                signals = con.execute(
+                    "SELECT COUNT(*) n FROM strategy_signals WHERE strategy_key=?", (key,)
+                ).fetchone()["n"]
+                accepted = con.execute(
+                    "SELECT COUNT(*) n FROM strategy_positions WHERE strategy_key=?", (key,)
+                ).fetchone()["n"]
+                open_rows = con.execute(
+                    "SELECT COUNT(*) n,COALESCE(SUM(margin),0) margin FROM strategy_positions WHERE strategy_key=? AND status='OPEN'",
+                    (key,)
+                ).fetchone()
+                partial_rows = con.execute(
+                    "SELECT COUNT(*) n,COALESCE(SUM(partial_net_pnl_usdt),0) pnl "
+                    "FROM strategy_positions WHERE strategy_key=? AND partial_qty>0",
+                    (key,)
+                ).fetchone()
+                open_partial_pnl = float(con.execute(
+                    "SELECT COALESCE(SUM(partial_net_pnl_usdt),0) FROM strategy_positions "
+                    "WHERE strategy_key=? AND status='OPEN' AND partial_qty>0",
+                    (key,)
+                ).fetchone()[0] or 0.0)
+                closed_rows = con.execute(
+                    "SELECT COUNT(*) n,COALESCE(SUM(CASE WHEN pnl_usdt>0 THEN 1 ELSE 0 END),0) wins,"
+                    "COALESCE(SUM(CASE WHEN pnl_usdt<0 THEN 1 ELSE 0 END),0) losses,"
+                    "COALESCE(SUM(CASE WHEN pnl_usdt>0 THEN pnl_usdt ELSE 0 END),0) gross_profit,"
+                    "COALESCE(SUM(CASE WHEN pnl_usdt<0 THEN -pnl_usdt ELSE 0 END),0) gross_loss,"
+                    "COALESCE(AVG(roi_pct),0) avg_roi,COALESCE(AVG(mfe_pct),0) avg_mfe,"
+                    "COALESCE(AVG(mae_pct),0) avg_mae,COALESCE(SUM(pnl_usdt),0) pnl "
+                    "FROM strategy_positions WHERE strategy_key=? AND status='CLOSED'",
+                    (key,)
+                ).fetchone()
+                wins, losses = int(closed_rows["wins"]), int(closed_rows["losses"])
+                decisive = wins+losses
+                pf = (float(closed_rows["gross_profit"])/float(closed_rows["gross_loss"])) if float(closed_rows["gross_loss"])>0 else ("∞" if float(closed_rows["gross_profit"])>0 else None)
+                unrealized = 0.0
+                # Use latest observed candle close for current virtual P/L; no live quote requests here.
+                open_positions = con.execute("SELECT * FROM strategy_positions WHERE strategy_key=? AND status='OPEN'",(key,)).fetchall()
+                for pos in open_positions:
+                    last = con.execute("SELECT close FROM market_history WHERE symbol=? ORDER BY candle_ts DESC LIMIT 1",(pos["symbol"],)).fetchone()
+                    if last and float(pos["qty"])>0:
+                        sign = 1 if pos["direction"]=="LONG" else -1
+                        mark = float(last["close"])
+                        unrealized += sign*float(pos["qty"])*(mark-float(pos["entry_price"])) - float(pos["entry_fee"]) - float(pos["qty"])*mark*float(cfg["fee_rate"])
+                first_signal_ts = con.execute(
+                    "SELECT MIN(candle_ts) FROM strategy_signals WHERE strategy_key=?", (key,)
+                ).fetchone()[0]
+                result.append({
+                    "key":key,"name":name,"enabled": bool(cfg["enabled"].get(key,True)) if key in EXPERIMENTS else True,
+                    "locked": key in LIVE_REFERENCE,"signals":int(signals),"accepted":int(accepted),
+                    "open":int(open_rows["n"]),"margin_used":round(float(open_rows["margin"]),4),
+                    "closed":int(closed_rows["n"]),"wins":wins,"losses":losses,
+                    "partial_closes":int(partial_rows["n"]),
+                    "partial_realized_net_pnl":float(partial_rows["pnl"]),
+                    "win_rate":(wins/decisive*100.0) if decisive else None,
+                    "avg_roi_pct":float(closed_rows["avg_roi"]) if int(closed_rows["n"]) else None,
+                    "avg_mfe_pct":float(closed_rows["avg_mfe"]) if int(closed_rows["n"]) else None,
+                    "avg_mae_pct":float(closed_rows["avg_mae"]) if int(closed_rows["n"]) else None,
+                    "profit_factor":pf,"realized_pnl":float(closed_rows["pnl"])+open_partial_pnl,
+                    "open_partial_realized_pnl":open_partial_pnl,
+                    "partial_realized_net_pnl":float(partial_rows["pnl"]),
+                    "unrealized_pnl":unrealized,"equity":float(account["equity"]),
+                    "max_drawdown_pct":float(con.execute("SELECT COALESCE(MAX(drawdown_pct),0) FROM strategy_equity_marks WHERE strategy_key=?",(key,)).fetchone()[0] or 0.0),
+                    "first_signal_ts":first_signal_ts,
+                    "last_signal_ts":con.execute("SELECT MAX(candle_ts) FROM strategy_signals WHERE strategy_key=?",(key,)).fetchone()[0]
+                })
+            last_event = con.execute("SELECT MAX(ts) FROM strategy_events").fetchone()[0]
+            first_observed_candle = con.execute("SELECT MIN(candle_ts) FROM market_history").fetchone()[0]
+            last_observed_candle = con.execute("SELECT MAX(candle_ts) FROM market_history").fetchone()[0]
+            symbols_observed = int(con.execute("SELECT COUNT(DISTINCT symbol) FROM market_history").fetchone()[0] or 0)
+            lens_reviews = []
+            for lens_key in sorted(LENS_KEYS):
+                aggregate = con.execute(
+                    "SELECT COUNT(*) total,COALESCE(SUM(passed),0) passed FROM signal_lens_reviews WHERE lens_key=?",
+                    (lens_key,)
+                ).fetchone()
+                strategy_row = next((row for row in result if row["key"] == lens_key), {})
+                total = int(aggregate["total"] or 0)
+                passed = int(aggregate["passed"] or 0)
+                lens_reviews.append({
+                    "key": lens_key, "name": STRATEGY_NAMES.get(lens_key, lens_key),
+                    "evaluated": total, "passed": passed, "rejected": total-passed,
+                    "pass_rate_pct": (passed/total*100.0) if total else None,
+                    "virtual_signals": int(strategy_row.get("signals", 0)),
+                    "closed": int(strategy_row.get("closed", 0)),
+                    "wins": int(strategy_row.get("wins", 0)),
+                    "losses": int(strategy_row.get("losses", 0)),
+                    "win_rate": strategy_row.get("win_rate"),
+                    "avg_roi_pct": strategy_row.get("avg_roi_pct"),
+                    "profit_factor": strategy_row.get("profit_factor"),
+                    "realized_pnl": strategy_row.get("realized_pnl", 0.0),
+                })
+            recent_lens_reviews = []
+            for row in con.execute(
+                "WITH ranked AS ("
+                " SELECT symbol,candle_ts,direction,lens_key,passed,score,reason,checks_json,id,"
+                " ROW_NUMBER() OVER (PARTITION BY symbol,direction,lens_key ORDER BY candle_ts DESC,id DESC) AS rn"
+                " FROM signal_lens_reviews) "
+                "SELECT symbol,candle_ts,direction,lens_key,passed,score,reason,checks_json "
+                "FROM ranked WHERE rn=1 ORDER BY candle_ts DESC,symbol,direction,lens_key LIMIT 12000"
+            ).fetchall():
+                item = dict(row)
+                try:
+                    detail = json.loads(item.pop("checks_json") or "{}")
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    detail = {}
+                item["checks"] = detail.get("checks", {}) if isinstance(detail, dict) else {}
+                item["metrics"] = detail.get("metrics", {}) if isinstance(detail, dict) else {}
+                recent_lens_reviews.append(item)
+            latest_lens_candle = con.execute("SELECT MAX(candle_ts) FROM signal_lens_reviews").fetchone()[0]
+            latest_lens_symbols = 0
+            if latest_lens_candle:
+                latest_lens_symbols = int(con.execute(
+                    "SELECT COUNT(DISTINCT symbol) FROM signal_lens_reviews WHERE candle_ts=?",
+                    (latest_lens_candle,)
+                ).fetchone()[0] or 0)
+            return {
+                "ok":True,"config":cfg,"strategies":result,"db_path":str(_paths()[0]),
+                "last_event_ts":last_event,"first_observed_candle_ts":first_observed_candle,
+                "last_observed_candle_ts":last_observed_candle,
+                "symbols_observed":symbols_observed,
+                "signal_lenses":lens_reviews,"recent_lens_reviews":recent_lens_reviews,
+                "scan_mode":"PARALLEL",
+                "scan_workers":max(1, min(8, int(os.getenv("ANALYSIS_WORKERS", "4")))),
+                "scan_symbols_last_candle":latest_lens_symbols,
+                "scan_last_candle_ts":latest_lens_candle,
+                "scan_scope":"Visos aktyvios kripto USDT perpetual rinkos; siauresnis sąrašas tik pasirinkus SELECTED režimą",
+                "confirmation_policy":"15m entry timing + closed 1h direction + closed 4h regime; 5 filters × LONG/SHORT, PASS and REJECT",
+            }
+        finally:
+            con.close()
+
+def self_test():
+    """Exercise LONG filters, independent directional lenses, and paired 30/70 management."""
+    def evaluate(volume, adx, price=102.0, mtf=None, macd=0.2):
+        f={"ema20":100.0,"ema50":99.0,"rsi":60.0,"adx":adx,"volume_ratio":volume,
+           "atr":1.0,"macd_hist":macd,"support_20":95.0,"resistance_20":110.0}
+        o={"open":price-0.5,"high":price+1,"low":price-1,"close":price}
+        mtf=mtf or {
+            "1h":{"trend":"BULLISH","close":102.0,"ema20":100.0,"ema50":99.0,"rsi":60.0,"adx":25.0,"macd_hist":0.2,"volume_ratio":1.1},
+            "4h":{"trend":"BULLISH","close":102.0,"ema20":100.0,"ema50":99.0,"rsi":60.0,"adx":22.0,"macd_hist":0.2,"volume_ratio":1.0},
+        }
+        with sqlite3.connect(":memory:") as c:
+            return _strategy_flags("TESTUSDT",datetime.now(timezone.utc).isoformat(),o,f,mtf,"BUY",True,c,_default_config())
+    flags, metrics=evaluate(1.3,31.0,102.0)
+    assert flags["CURRENT_GATE_PARTIAL_30_70"]
+    assert flags["LONG_FILTER_B_VOLUME_12"] and flags["LONG_FILTER_C_ADX_30"]
+    assert flags["LONG_FILTER_E_VOLUME_ADX"] and flags["LONG_FILTER_H_ALL_THREE"]
+    # New no-chase + volume strategy is accepted only when the base LONG is not extended.
+    no_chase_flags, _ = evaluate(1.3,25.0,101.0)
+    assert no_chase_flags["LONG_NO_CHASE_VOLUME_12"]
+    assert flags["LENS_TREND_ALIGNMENT"] and flags["LENS_MOMENTUM_VOLUME"]
+    assert metrics["direction_by_key"]["CURRENT_GATE_PARTIAL_30_70"]=="LONG"
+    assert len(metrics["lens_reviews"])==10
+    assert set(metrics["timeframes"]) == {"15m", "1h", "4h"}
+    # A 4h regime conflict must block full three-timeframe trend alignment.
+    conflicted = {
+        "1h": {"trend":"BULLISH","close":102.0,"ema20":100.0,"ema50":99.0,"rsi":60.0,"adx":25.0,"macd_hist":0.2,"volume_ratio":1.1},
+        "4h": {"trend":"BEARISH","close":98.0,"ema20":100.0,"ema50":101.0,"rsi":40.0,"adx":22.0,"macd_hist":-0.2,"volume_ratio":1.0},
+    }
+    conflict_flags, _ = evaluate(1.3, 31.0, 102.0, mtf=conflicted)
+    assert not conflict_flags["LENS_TREND_ALIGNMENT"]
+    # Trend-aligned SHORT lens can evaluate independently even when the LOCAL candidate is HOLD.
+    short_mtf={
+        "1h":{"trend":"BEARISH","close":98.0,"ema20":100.0,"ema50":101.0,"rsi":40.0,"adx":25.0,"macd_hist":-0.2,"volume_ratio":1.1},
+        "4h":{"trend":"BEARISH","close":98.0,"ema20":100.0,"ema50":101.0,"rsi":40.0,"adx":22.0,"macd_hist":-0.2,"volume_ratio":1.0},
+    }
+    short_f={"ema20":100.0,"ema50":101.0,"rsi":40.0,"adx":32.0,"volume_ratio":1.3,
+             "atr":1.0,"macd_hist":-0.2,"support_20":99.0,"resistance_20":105.0}
+    short_o={"open":98.5,"high":99.0,"low":97.0,"close":98.0}
+    with sqlite3.connect(":memory:") as c:
+        short_flags, short_metrics=_strategy_flags("TESTUSDT",datetime.now(timezone.utc).isoformat(),
+            short_o,short_f,short_mtf,"HOLD",False,c,_default_config())
+    assert short_flags["LENS_TREND_ALIGNMENT"] and short_flags["LENS_MOMENTUM_VOLUME"]
+    assert short_metrics["direction_by_key"]["LENS_TREND_ALIGNMENT"]=="SHORT"
+    print("FORWARD PAPER SELF-TEST PASSED: strategy filters, LONG/SHORT lenses, 15m+1h+4h context, 4h conflict guard, paired 30/70 key.")
+

@@ -1,0 +1,53 @@
+{
+  "strategy": "LENS 2.0 signals from supplied CSV; fixed TP/SL portfolio replay",
+  "signal_file": "/home/aurimas/autotrading/research/lens_replay/lens_replay_signals.csv",
+  "signal_count_lens2_buy": 2607,
+  "signals_accepted": 80,
+  "signals_skipped": 2527,
+  "closed_trades": 39,
+  "open_at_end": 41,
+  "tp": 27,
+  "sl": 12,
+  "wins_closed_net": 27,
+  "losses_closed_net": 12,
+  "win_rate_closed_pct": 69.23076923076923,
+  "closed_net_pnl_usdt": 92.69213299199998,
+  "profit_factor_closed_net": 1.9396963124844424,
+  "cash_balance_end_usdt": 21.66263299199998,
+  "reserved_margin_end_usdt": 369.0,
+  "unrealized_net_if_closed_at_end_usdt": -11.336261952036702,
+  "ending_equity_mark_to_market_usdt": 379.3263710399633,
+  "max_open_positions": 50,
+  "peak_open_positions": 45,
+  "data_period": {
+    "first_signal_utc": "2026-12-22T15:16:14.670000+00:00",
+    "last_signal_utc": "2026-12-30T08:02:54.217000+00:00",
+    "market_data_end_utc": "2026-12-30T16:14:59.999000+00:00"
+  },
+  "assumptions": {
+    "starting_balance_usdt": 300.0,
+    "margin_per_trade_usdt": 9.0,
+    "leverage": 10.0,
+    "notional_per_trade_usdt": 90.0,
+    "tp_roi_on_margin_pct": 80.0,
+    "sl_roi_on_margin_pct": -90.0,
+    "tp_price_move_pct": 8.0,
+    "sl_price_move_pct": 9.0,
+    "max_simultaneous_positions": 50,
+    "fee_per_side_pct": 0.055,
+    "slippage_per_side_pct": 0.02,
+    "same_candle_tp_and_sl": "SL first",
+    "entry_bar_rule": "first 15m candle opening strictly after signal timestamp",
+    "same_symbol_rule": "one simultaneous position per symbol unless --allow-same-symbol",
+    "no_time_based_exit": true,
+    "open_positions_at_end": "left open and marked to market; not force-closed",
+    "liquidation_model": "not modeled separately; fixed SL at -90% margin ROI is used",
+    "signal_generation": "not regenerated; uses rows where supplied CSV lens2_buy is true"
+  },
+  "skip_reasons": {
+    "SYMBOL_ALREADY_OPEN": 463,
+    "INSUFFICIENT_FREE_CASH": 2064
+  },
+  "download_errors": [],
+  "invalid_signal_rows": 0
+}

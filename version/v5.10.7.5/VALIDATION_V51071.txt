@@ -1,0 +1,63 @@
+V5.10.7.1 REVIEWED BUILD – VALIDATION
+======================================
+
+Source build: audited V5.10.7 code + regression fixes
+Release version: 5.10.7.1
+Tests are offline. Bybit responses are mocked. No exchange orders or API calls.
+
+RESULTS
+-------
+0. Bybit endpoint contract review:
+   PASS – instruments-info query now uses documented category/limit/cursor parameters;
+   USDT quote/settle filtering is performed against the response instrument metadata.
+
+1. Python compile:
+   PASS – ai_paper_trader.py
+   PASS – trade_intelligence.py
+   PASS – local_strategy_engine.py
+   PASS – indicators.py
+   PASS – strategy_forward.py
+   PASS – mtf_snapshot_store.py
+   PASS – test_v51071_reviewed.py
+
+2. Regression tests:
+   PASS – 41 tests
+   Includes:
+   - Bybit crypto/TradFi instrument classification;
+   - pagination / repeated cursor and atomic universe replacement;
+   - all-linear ticker cache kept for existing position management;
+   - actual WAIT opens no position and changes no cash/state;
+   - AI parser fences, malformed JSON, duplicate keys, bool / NaN values;
+   - LENS duplicate, invalid direction and invalid boolean handling;
+   - entry gate nonfinite values, invalid support/resistance and volume ratio;
+   - risk tiers and portfolio stop-risk validation;
+   - Bybit instruments-info request uses only documented request parameters;
+   - missing/invalid position direction never silently defaults to LONG; liquidation/trailing helpers fail closed;
+   - corrupt three-stage exit state rejection;
+   - atomic opening rollback if agent audit persistence fails;
+   - atomic closing rollback if trade-history persistence fails;
+   - successful close writes trade, cash, cooldown and state together;
+   - portfolio equity fails closed on corrupt positions and price quotes.
+
+3. Application self-test:
+   PASS – ai_paper_trader.py --self-test
+   Output confirms PAPER-only behaviour, new-entry crypto universe, true WAIT,
+   risk gates, exit policy and portfolio risk tests.
+
+4. Database:
+   Installer runs PRAGMA integrity_check on the cloned PAPER DB before
+   switching current. No database schema migration is added in this release.
+
+5. Deployment:
+   bash -n checks for installer and rollback script.
+   Runtime installation was not performed on the user's computer.
+
+KNOWN LIMITATIONS / NOT VERIFIED
+--------------------------------
+- No live Bybit public API request was executed; only mock responses.
+- No live account/position endpoint was queried.
+- 1m OHLC for intrabar management is not included in this release.
+- This is not a strategy-profitability validation.
+- A Python startup warning from the container's unrelated artifact_tool
+  spreadsheet warmup appears on stderr, but compile/test/self-test exit
+  codes are all 0 and the bot tests complete successfully.

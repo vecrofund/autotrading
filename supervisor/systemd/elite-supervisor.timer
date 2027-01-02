@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the Autotrading read-only PAPER position monitor every 5 minutes through noon
+
+[Timer]
+OnCalendar=2026-12-29 02..11:0/5:00
+AccuracySec=1s
+Persistent=false
+Unit=elite-supervisor.service
+
+[Install]
+WantedBy=timers.target

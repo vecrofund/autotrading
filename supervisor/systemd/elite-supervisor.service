@@ -1,0 +1,11 @@
+[Unit]
+Description=Autotrading read-only health and PAPER evidence report
+After=default.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/aurimas/autotrading
+ExecStart=/usr/bin/python3 /home/aurimas/autotrading/supervisor/elite_supervisor.py --once
+NoNewPrivileges=yes
+UMask=0077
+

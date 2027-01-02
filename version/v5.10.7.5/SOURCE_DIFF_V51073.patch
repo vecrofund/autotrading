@@ -1,0 +1,265 @@
+--- v5.10.7.2/ai_paper_trader.py
++++ v5.10.7.3/ai_paper_trader.py
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env python3
+ """
+-V5.10.7.1: reviewed PAPER trader with hardened AI parsing, entry validation, and atomic position accounting.
++V5.10.7.3: reviewed PAPER trader with hardened AI parsing, entry validation, and atomic position accounting.
+ - Public Bybit USDT linear perpetual market data; no exchange keys and no live orders.
+ - AI proposes BUY / HOLD / SELL decisions; deterministic risk controls execute paper trades.
+ - One multi-timeframe evaluation per newly closed 15m candle, using the last closed 15m / 1h / 4h context.
+@@ -29,9 +29,10 @@
+ import strategy_forward
+ import trade_intelligence
+ import mtf_snapshot_store  # Additive MTF telemetry; never participates in trade decisions.
++import bybit_instrument_filter
+ 
+ load_dotenv()
+-# V5.10.7.1: scan only Bybit-confirmed crypto USDT linear perpetuals for new entries.
++# V5.10.7.3: scan only Bybit-confirmed crypto USDT linear perpetuals for new entries.
+ SYMBOLS = []
+ # The dashboard may pass an explicit selection. If it passes the full universe,
+ # the engine rotates across the complete eligible universe for analysis by default.
+@@ -433,44 +434,8 @@
+ 
+ 
+ def bybit_crypto_instrument_rejection_reason(item):
+-    """Fail-closed classifier for new-entry universe using Bybit instrument metadata.
+-
+-    Bybit's linear category includes both crypto perpetuals and TradFi perpetuals.
+-    TradFi instruments expose region/underlying metadata; unknown or incomplete
+-    classifications are excluded from new entries rather than guessed as crypto.
+-    """
+-    if not isinstance(item, dict):
+-        return "invalid instrument metadata"
+-
+-    symbol = str(item.get("symbol") or "").strip().upper()
+-    base = str(item.get("baseCoin") or "").strip().upper()
+-    if not symbol or not symbol.endswith("USDT"):
+-        return "not a USDT-quoted symbol"
+-    if not base:
+-        return "missing baseCoin"
+-    if symbol != f"{base}USDT":
+-        return "symbol/baseCoin mismatch"
+-    if item.get("status") != "Trading":
+-        return "instrument is not Trading"
+-    if item.get("quoteCoin") != "USDT" or item.get("settleCoin") != "USDT":
+-        return "not USDT-quoted and USDT-settled"
+-    if item.get("contractType") != "LinearPerpetual":
+-        return "not a linear perpetual contract"
+-    tags = item.get("tags", [])
+-    if tags is None or not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags):
+-        return "invalid/missing Bybit instrument tags metadata"
+-    if any(tag.strip().upper() == "ST" for tag in tags):
+-        return "Bybit ST (Special Treatment) risk tag; new entries disabled"
+-    # These fields are documented by Bybit for TradFi perpetual classification.
+-    # A missing field is treated as unknown, not silently allowed.
+-    for field in ("symbolType", "marketRegion", "underlyingTicker"):
+-        if field not in item or item.get(field) is None:
+-            return f"missing Bybit classification field: {field}"
+-        value = str(item.get(field)).strip()
+-        if value:
+-            return f"non-crypto/region metadata: {field}={value}"
+-
+-    return None
++    """Delegate to the shared dashboard/PAPER Bybit crypto-only classifier."""
++    return bybit_instrument_filter.bybit_crypto_linear_rejection_reason(item)
+ 
+ 
+ def is_bybit_crypto_linear_instrument(item):
+--- v5.10.7.2/dashboard.py
++++ v5.10.7.3/dashboard.py
+@@ -9,6 +9,7 @@
+ import strategy_forward
+ import strategy_history
+ import trade_intelligence
++import bybit_instrument_filter
+ from dotenv import load_dotenv
+ 
+ ROOT = Path(__file__).resolve().parent
+@@ -85,13 +86,6 @@
+ ASSETS=[]
+ ALLOWED_SYMBOLS=set()
+ DEFAULT_SYMBOLS=[]
+-NON_CRYPTO_BASES = {
+-    "AAPL", "AMZN", "AMD", "AVGO", "BA", "BABA", "BAC", "BRK", "CL", "COIN",
+-    "COST", "CRM", "CVX", "DIS", "GOOGL", "GS", "INTC", "JNJ", "JPM", "KO",
+-    "MA", "META", "MSFT", "MSTR", "NFLX", "NKE", "NVDA", "ORCL", "PFE", "PLTR",
+-    "QCOM", "QQQ", "SBUX", "SMCI", "SOXL", "SOXS", "SPY", "T", "TSLA", "UNH",
+-    "WMT", "XOM", "USOIL", "UKOIL", "US500", "US100", "US30", "GOLD", "SILVER"
+-}
+ _assets_cache_at=0.0
+ _ticker_cache={}
+ _ticker_mark_cache={}
+@@ -480,29 +474,28 @@
+ 
+ 
+ def refresh_assets(force=False):
++    """Refresh dashboard markets with the same fail-closed classifier as the PAPER engine."""
+     global ASSETS, ALLOWED_SYMBOLS, _assets_cache_at
+-    if ASSETS and not force and time.time()-_assets_cache_at<21600: return ASSETS
+-    cursor=None; found=[]
+-    while True:
+-        params={"category":"linear","settleCoin":"USDT","limit":1000}
+-        if cursor: params["cursor"]=cursor
+-        r=requests.get(BYBIT_BASE_URL+"/v5/market/instruments-info",params=params,timeout=20)
+-        r.raise_for_status(); payload=r.json()
+-        if payload.get("retCode")!=0: raise RuntimeError(str(payload.get("retMsg")))
+-        result=payload.get("result",{})
+-        for item in result.get("list",[]):
+-            if item.get("status")=="Trading" and item.get("quoteCoin")=="USDT" and item.get("settleCoin")=="USDT" and item.get("contractType")=="LinearPerpetual":
+-                sym=item.get("symbol","")
+-                if sym.endswith("USDT"):
+-                    base=str(item.get("baseCoin",sym[:-4]) or sym[:-4]).upper()
+-                    if base not in NON_CRYPTO_BASES:
+-                        found.append({"symbol":sym,"name":base,"ticker":base})
+-        cursor=result.get("nextPageCursor")
+-        if not cursor: break
+-    ASSETS=sorted(found,key=lambda x:x["symbol"])
+-    ALLOWED_SYMBOLS={x["symbol"] for x in ASSETS}
+-    _assets_cache_at=time.time()
++    if ASSETS and not force and time.time() - _assets_cache_at < 21600:
++        return ASSETS
++
++    def fetch_page(params):
++        response = requests.get(
++            BYBIT_BASE_URL + "/v5/market/instruments-info",
++            params=params,
++            timeout=20,
++        )
++        response.raise_for_status()
++        return response.json()
++
++    # Build a complete replacement first. On any API/pagination failure, keep the
++    # last good ASSETS/ALLOWED_SYMBOLS cache instead of replacing it with a partial list.
++    refreshed_assets = bybit_instrument_filter.collect_verified_crypto_assets(fetch_page)
++    ASSETS = refreshed_assets
++    ALLOWED_SYMBOLS = {item["symbol"] for item in refreshed_assets}
++    _assets_cache_at = time.time()
+     return ASSETS
++
+ 
+ def _refresh_bybit_ticker_caches(force=False):
+     global _ticker_cache,_ticker_mark_cache,_ticker_cache_at
+--- /dev/null
++++ b/bybit_instrument_filter.py
++"""Shared fail-closed classifier for Bybit crypto USDT linear perpetual instruments.
++
++Keep this module dependency-free so both the PAPER engine and dashboard market
++selector use exactly the same asset-class rules.
++"""
++from __future__ import annotations
++
++
++def bybit_crypto_linear_rejection_reason(item):
++    """Return a rejection reason, or None for a verified crypto USDT perpetual.
++
++    Bybit's `linear` category includes crypto and TradFi perpetual contracts.
++    The metadata fields are evaluated rather than base-ticker deny-lists, because
++    legitimate crypto tickers can collide with public-company ticker symbols.
++    """
++    if not isinstance(item, dict):
++        return "invalid instrument metadata"
++
++    symbol = str(item.get("symbol") or "").strip().upper()
++    base = str(item.get("baseCoin") or "").strip().upper()
++
++    if not symbol or not symbol.endswith("USDT"):
++        return "not a USDT-quoted symbol"
++    if not base:
++        return "missing baseCoin"
++    if symbol != f"{base}USDT":
++        return "symbol/baseCoin mismatch"
++    if item.get("status") != "Trading":
++        return "instrument is not Trading"
++    if item.get("quoteCoin") != "USDT" or item.get("settleCoin") != "USDT":
++        return "not USDT-quoted and USDT-settled"
++    if item.get("contractType") != "LinearPerpetual":
++        return "not a linear perpetual contract"
++
++    tags = item.get("tags", [])
++    if tags is None or not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags):
++        return "invalid/missing Bybit instrument tags metadata"
++    if any(tag.strip().upper() == "ST" for tag in tags):
++        return "Bybit ST (Special Treatment) risk tag; new entries disabled"
++
++    # These fields are present on the current Bybit instrument response.
++    # Empty values mean "not applicable"; non-empty values identify TradFi
++    # instrument type, market region, or the native underlying ticker.
++    for field in ("symbolType", "marketRegion", "underlyingTicker"):
++        if field not in item or item.get(field) is None:
++            return f"missing Bybit classification field: {field}"
++        value = str(item.get(field)).strip()
++        if value:
++            return f"non-crypto/region metadata: {field}={value}"
++
++    return None
++
++
++def is_bybit_crypto_linear_instrument(item) -> bool:
++    return bybit_crypto_linear_rejection_reason(item) is None
++
++
++def instruments_info_request_params(cursor: str | None = None) -> dict:
++    """Build documented /v5/market/instruments-info request parameters.
++
++    settleCoin is a response attribute, not a supported query parameter.
++    """
++    params = {"category": "linear", "limit": 1000}
++    if cursor:
++        params["cursor"] = str(cursor)
++    return params
++
++
++def collect_verified_crypto_assets(fetch_page, max_pages: int = 100) -> list[dict]:
++    """Collect and validate all eligible crypto assets using a page-fetch callback.
++
++    The callback receives documented request parameters and must return the
++    decoded Bybit response object. Existing callers should only replace their
++    cache after this function returns successfully.
++    """
++    if not callable(fetch_page):
++        raise TypeError("fetch_page must be callable")
++    try:
++        max_pages = int(max_pages)
++    except (TypeError, ValueError, OverflowError) as exc:
++        raise ValueError("max_pages must be a positive integer") from exc
++    if max_pages <= 0:
++        raise ValueError("max_pages must be a positive integer")
++
++    cursor = None
++    seen_cursors = set()
++    found = {}
++
++    for _page_number in range(max_pages):
++        payload = fetch_page(instruments_info_request_params(cursor))
++        if not isinstance(payload, dict):
++            raise RuntimeError("Bybit instruments-info returned a non-object JSON payload")
++        if payload.get("retCode") != 0:
++            raise RuntimeError(f"Bybit instruments-info failed: {payload.get('retMsg')}")
++        result = payload.get("result")
++        if not isinstance(result, dict) or not isinstance(result.get("list"), list):
++            raise RuntimeError("Bybit instruments-info returned an invalid result/list")
++
++        for item in result["list"]:
++            if not is_bybit_crypto_linear_instrument(item):
++                continue
++            symbol = str(item.get("symbol") or "").strip().upper()
++            base = str(item.get("baseCoin") or "").strip().upper()
++            if symbol and base:
++                found[symbol] = {"symbol": symbol, "name": base, "ticker": base}
++
++        next_cursor = result.get("nextPageCursor")
++        if not next_cursor:
++            break
++        next_cursor = str(next_cursor)
++        if next_cursor in seen_cursors or next_cursor == cursor:
++            raise RuntimeError("Bybit instruments-info returned a repeated pagination cursor")
++        seen_cursors.add(next_cursor)
++        cursor = next_cursor
++    else:
++        raise RuntimeError(f"Bybit instruments-info pagination exceeded {max_pages} pages")
++
++    if not found:
++        raise RuntimeError("Bybit instruments-info returned no verified crypto USDT LinearPerpetual symbols")
++    return sorted(found.values(), key=lambda item: item["symbol"])

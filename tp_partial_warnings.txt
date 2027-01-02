@@ -1,0 +1,27 @@
+PARTIAL TP OBSERVED-PRICE TEST LIMITATIONS
+=========================================
+DB: /home/aurimas/autotrading/current/paper_trading.sqlite3
+Trades tested: 21
+Scenario rows: 84
+Fee=0.00055; slippage=0.0002; ATR trail=1.5
+
+Trade 1: trūksta timestamp / entry / exit / qty / pnl / initial_stop / margin; praleistas.
+Trade 2: trūksta timestamp / entry / exit / qty / pnl / initial_stop / margin; praleistas.
+Trade 3: trūksta timestamp / entry / exit / qty / pnl / initial_stop / margin; praleistas.
+Trade 4: trūksta timestamp / entry / exit / qty / pnl / initial_stop / margin; praleistas.
+Trade 5: trūksta timestamp / entry / exit / qty / pnl / initial_stop / margin; praleistas.
+Trade 6: trūksta timestamp / entry / exit / qty / pnl / initial_stop / margin; praleistas.
+Trade 7: trūksta timestamp / entry / exit / qty / pnl / initial_stop / margin; praleistas.
+Trade 8: trūksta timestamp / entry / exit / qty / pnl / initial_stop / margin; praleistas.
+Trade 9: trūksta timestamp / entry / exit / qty / pnl / initial_stop / margin; praleistas.
+Trade 10: trūksta timestamp / entry / exit / qty / pnl / initial_stop / margin; praleistas.
+Trade 11: trūksta timestamp / entry / exit / qty / pnl / initial_stop / margin; praleistas.
+Trade 12: trūksta timestamp / entry / exit / qty / pnl / initial_stop / margin; praleistas.
+Trade 13: trūksta timestamp / entry / exit / qty / pnl / initial_stop / margin; praleistas.
+Trade 14: trūksta timestamp / entry / exit / qty / pnl / initial_stop / margin; praleistas.
+Trade 15: trūksta timestamp / entry / exit / qty / pnl / initial_stop / margin; praleistas.
+Trade 16: trūksta timestamp / entry / exit / qty / pnl / initial_stop / margin; praleistas.
+Trade 17: trūksta timestamp / entry / exit / qty / pnl / initial_stop / margin; praleistas.
+Trade 21 DOGEUSDT: tik 1 stebėjimo taškai; rezultatas labai ribotas.
+
+Limitations: sparse decisions/market_snapshots can miss price touches between observations; the counterfactual is stopped at each trade's actual exit timestamp; historical AI exits and Mark Price liquidation are not fully reconstructed. Partial entry fee is allocated pro-rata; residual runner is marked/exited at the same horizon.

@@ -1,0 +1,25 @@
+TP SENSITIVITY DATA WARNINGS
+===========================
+DB: /home/aurimas/autotrading/current/paper_trading.sqlite3
+Valid trades loaded: 21
+Scenario rows: 140
+Fee rate: 0.00055; slippage: 0.0002; trail ATR: 1.5
+
+Trade ID 1 praleistas: nėra entry_ts / exit_ts
+Trade ID 2 praleistas: nėra entry_ts / exit_ts
+Trade ID 3 praleistas: nėra entry_ts / exit_ts
+Trade ID 4 praleistas: nėra entry_ts / exit_ts
+Trade ID 5 praleistas: nėra entry_ts / exit_ts
+Trade ID 6 praleistas: nėra tinkamos initial_stop reikšmės
+Trade ID 7 praleistas: nėra tinkamos initial_stop reikšmės
+Trade ID 8 praleistas: nėra tinkamos initial_stop reikšmės
+Trade ID 9 praleistas: nėra tinkamos initial_stop reikšmės
+Trade ID 10 praleistas: nėra tinkamos initial_stop reikšmės
+Trade ID 11 praleistas: nėra tinkamos initial_stop reikšmės
+Trade ID 12 praleistas: nėra tinkamos initial_stop reikšmės
+Trade ID 13 praleistas: nėra tinkamos initial_stop reikšmės
+Trade ID 14 praleistas: nėra tinkamos initial_stop reikšmės
+Trade ID 15 praleistas: nėra tinkamos initial_stop reikšmės
+Trade ID 16 praleistas: nėra tinkamos initial_stop reikšmės
+Trade ID 17 praleistas: nėra tinkamos initial_stop reikšmės
+Trade ID 21 DOGEUSDT: tik 0 pilnų 1m žvakių; mažas padengimas

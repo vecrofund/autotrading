@@ -1,0 +1,18 @@
+Validation performed:
+- Python compile: PASS
+- Inline JavaScript syntax: PASS (node --check)
+- Monitoring menu and page identifiers: PASS
+- Monitoring API route and persistent SQLite schema: PASS
+- Runtime helper test against Linux /proc and temporary monitoring DB: PASS
+- Sample insert/read and JSON serialization: PASS
+- /proc collector fields: CPU, RSS, VSZ, threads, FDs, uptime, read/write I/O
+- Host CPU, load, RAM and disk collection: implemented
+- 30-day retention and 15-second background sampler configured
+- 1-vCPU / 2-GB fit estimate based on combined bot + Dashboard CPU p95 and RSS peak; no verdict before 24h, 48-72h recommended
+- No psutil dependency added
+- No additional Bybit API requests added
+
+Environment limitations:
+- Flask is not installed in the packaging sandbox, so the HTTP route and browser end-to-end rendering could not be exercised here.
+- Live scanner telemetry is limited to fields actually exported by market_scan_status.json; unavailable fields remain unavailable, not fabricated.
+- Actual 1 vCPU / 2 GB suitability requires 48-72 hours of measurements under the user's full-market scanner workload and later verification on the target VPS.

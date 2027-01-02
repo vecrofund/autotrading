@@ -1,0 +1,2287 @@
+#!/usr/bin/env python3
+"""
+V5.10.3 (trade intelligence, local specialist agents, excursion tracking, portfolio risk and replay provenance) three-mode OpenAI/local PAPER trader with equity-based MARGIN sizing.
+- Public Bybit USDT linear perpetual market data; no exchange keys and no live orders.
+- AI proposes BUY / HOLD / SELL decisions; deterministic risk controls execute paper trades.
+- One multi-timeframe evaluation per newly closed 15m candle, using the last closed 15m / 1h / 4h context.
+"""
+import os, time, json, sqlite3, logging, re, threading, uuid, sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from decimal import Decimal, ROUND_DOWN
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+
+try:
+    APP_VERSION = (Path(__file__).resolve().parent / "VERSION").read_text(encoding="utf-8").strip() or "unknown"
+except Exception:
+    APP_VERSION = "unknown"
+
+import requests
+import pandas as pd
+import numpy as np
+from dotenv import load_dotenv
+try:
+    from openai import OpenAI
+except ImportError:
+    OpenAI = None
+import local_strategy_engine
+import indicators as shared_indicators
+import strategy_forward
+import trade_intelligence
+
+load_dotenv()
+# V5.8.30: discover all active Bybit USDT-settled linear perpetuals dynamically.
+SYMBOLS = []
+# The dashboard may pass an explicit selection. If it passes the full universe,
+# the engine rotates across the complete eligible universe for analysis by default.
+REQUESTED_SYMBOLS = [x.strip().upper() for x in os.getenv("SYMBOLS", "").split(",") if x.strip()]
+# Full-universe analysis is the default. TOP_LIQUID_SYMBOLS is retained only
+# for configuration compatibility; legacy TOP_LIQUID mode now upgrades to ALL.
+TOP_LIQUID_SYMBOLS = max(1, min(100, int(os.getenv("TOP_LIQUID_SYMBOLS", "20"))))
+# Bybit's linear category can also contain synthetic equities/commodities.
+NON_CRYPTO_BASES = {
+    "AAPL", "AMZN", "AMD", "AVGO", "BA", "BABA", "BAC", "BRK", "CL", "COIN",
+    "COST", "CRM", "CVX", "DIS", "GOOGL", "GS", "INTC", "JNJ", "JPM", "KO",
+    "MA", "META", "MSFT", "MSTR", "NFLX", "NKE", "NVDA", "ORCL", "PFE", "PLTR",
+    "QCOM", "QQQ", "SBUX", "SMCI", "SOXL", "SOXS", "SPY", "T", "TSLA", "UNH",
+    "WMT", "XOM", "USOIL", "UKOIL", "US500", "US100", "US30", "GOLD", "SILVER"
+}
+INTERVAL = "15m"
+BYBIT_BASE_URL = os.getenv("BYBIT_BASE_URL", "https://api.bybit.com")
+UNIVERSE_REFRESH_SECONDS = int(os.getenv("UNIVERSE_REFRESH_SECONDS", "21600"))
+TICKER_REFRESH_SECONDS = int(os.getenv("TICKER_REFRESH_SECONDS", "20"))
+SCAN_BATCH_SIZE = max(1, min(200, int(os.getenv("SCAN_BATCH_SIZE", "20"))))
+PRIORITY_SCAN_SYMBOLS = max(20, int(os.getenv("PRIORITY_SCAN_SYMBOLS", "100")))
+BACKGROUND_SCAN_EVERY = max(2, int(os.getenv("BACKGROUND_SCAN_EVERY", "5")))
+# Request pacing is enforced centrally by _reserve_bybit_request_slot; no extra
+# per-symbol sleep is needed when cycling through the full universe.
+SCAN_BATCH_PAUSE_SECONDS = max(0.0, float(os.getenv("SCAN_BATCH_PAUSE_SECONDS", "0")))
+BYBIT_MIN_REQUEST_INTERVAL = max(0.20, float(os.getenv("BYBIT_MIN_REQUEST_INTERVAL", "0.25")))
+ANALYSIS_WORKERS = max(1, min(8, int(os.getenv("ANALYSIS_WORKERS", "4"))))
+BYBIT_KLINE_CACHE_SECONDS = max(30, int(os.getenv("BYBIT_KLINE_CACHE_SECONDS", "90")))
+_bybit_request_lock = threading.Lock()
+_bybit_next_request_at = 0.0
+_bybit_kline_cache = {}
+UNIVERSE_MAX_SYMBOLS = int(os.getenv("UNIVERSE_MAX_SYMBOLS", "0"))
+_universe_loaded_at = 0.0
+_ticker_cache = {}  # Last traded price cache (execution/mark-to-market simulation)
+_ticker_mark_cache = {}  # Bybit Mark Price cache (liquidation trigger only)
+_ticker_turnover = {}
+_ticker_cache_at = 0.0
+_risk_limit_cache = {}  # symbol -> (fetched_at, normalized risk tiers)
+_instrument_size_rules = {}  # symbol -> Bybit min notional / qty step / max market qty
+RISK_LIMIT_CACHE_SECONDS = max(60, int(os.getenv("RISK_LIMIT_CACHE_SECONDS", "900")))
+LIQUIDATION_STOP_BUFFER_PCT = max(0.1, min(2.0, float(os.getenv("LIQUIDATION_STOP_BUFFER_PCT", "0.5"))))
+_scan_cursor = 0
+_background_scan_cursor = 0
+_scan_cycle_count = 0
+_scan_cycle_complete = True
+_scan_pass_number = 0
+_scan_pass_started_at = None
+_scan_last_completed_at = None
+_scan_progress_file = Path(__file__).resolve().parent / "market_scan_status.json"
+_market_selection_file = Path(__file__).resolve().parent / "selected_markets.json"
+
+START_BALANCE = float(os.getenv("START_BALANCE", "200"))
+# MARGIN is a percentage of CURRENT marked-to-market virtual equity.
+# Position notional = MARGIN * LEVERAGE; leverage scales exposure, not the MARGIN amount.
+POSITION_MARGIN_PCT = float(os.getenv("POSITION_MARGIN_PCT", os.getenv("POSITION_NOTIONAL_PCT", os.getenv("TRADE_MARGIN_PCT", "5"))))
+LEVERAGE = float(os.getenv("LEVERAGE", "10"))
+MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "8"))
+# A fresh entry must have corroboration from at least this many of the five
+# direction-specific LENS confirmation models. Missing/failed LENS data is fail-closed.
+ENTRY_MIN_LENS_PASSES = max(1, min(5, int(os.getenv("ENTRY_MIN_LENS_PASSES", "2"))))
+MAX_PORTFOLIO_STOP_RISK_PCT = max(0.5, min(25.0, float(os.getenv("MAX_PORTFOLIO_STOP_RISK_PCT", "5.0"))))
+ENTRY_QUALITY_HARD_GATE = os.getenv("ENTRY_QUALITY_HARD_GATE", "0").strip().lower() in ("1", "true", "yes")
+ENTRY_QUALITY_MIN_SCORE = max(0.0, min(100.0, float(os.getenv("ENTRY_QUALITY_MIN_SCORE", "65"))))
+
+ENTRY_LENS_KEYS = (
+    "LENS_TREND_ALIGNMENT", "LENS_MOMENTUM_VOLUME", "LENS_PULLBACK_ENTRY",
+    "LENS_BREAKOUT_CONFIRMATION", "LENS_EXHAUSTION_GUARD",
+)
+if not np.isfinite(POSITION_MARGIN_PCT) or not (0.5 <= POSITION_MARGIN_PCT <= 100.0):
+    raise ValueError("POSITION_MARGIN_PCT must be between 0.5 and 100 percent of current equity.")
+if not np.isfinite(LEVERAGE) or not (1.0 <= LEVERAGE <= 10.0):
+    raise ValueError("LEVERAGE must be between 1x and 10x.")
+if not (1 <= MAX_OPEN_POSITIONS <= 50):
+    raise ValueError("MAX_OPEN_POSITIONS must be between 1 and 50.")
+RISK_PCT = float(os.getenv("RISK_PCT", "0.03"))
+BYBIT_TAKER_FEE_RATE = float(os.getenv("BYBIT_TAKER_FEE_RATE", "0.00055"))  # Bybit VIP 0 USDT perpetual market/taker
+SLIPPAGE = float(os.getenv("SLIPPAGE", "0.0002"))
+POST_TP_TRAIL_ATR = max(0.5, min(5.0, float(os.getenv("POST_TP_TRAIL_ATR", "1.5"))))
+POLL_SECONDS = int(os.getenv("POLL_SECONDS", "20"))
+MODEL = os.getenv("OPENAI_MODEL", "gpt-6-luna")
+MAX_API_SPEND_USD = min(5.00, max(0.0, float(os.getenv("MAX_API_SPEND_USD", "4.50"))))
+MAX_DAILY_API_SPEND_USD = min(3.00, max(0.0, float(os.getenv("MAX_DAILY_API_SPEND_USD", "3.00"))))
+# OpenAI Standard API rates, USD per 1M tokens. gpt-6-luna is the default.
+MODEL_PRICING = {
+    "gpt-6-luna": {"input": 0.10, "cached_input": 0.01, "output": 0.50},
+    "gpt-6.1-terra": {"input": 1.00, "cached_input": 0.05, "output": 5.00},
+    "gpt-6.2-sol": {"input": 2.00, "cached_input": 0.10, "output": 10.00},
+    "gpt-6.3-astra": {"input": 8.00, "cached_input": 0.40, "output": 40.00},
+}
+MAX_OUTPUT_TOKENS = max(150, min(2000, int(os.getenv("MAX_OUTPUT_TOKENS", "650"))))
+MAX_API_CALLS_PER_HOUR = max(1, min(600, int(os.getenv("MAX_API_CALLS_PER_HOUR", "30"))))
+AI_ENABLED = os.getenv("AI_ENABLED", "1").strip().lower() not in ("0", "false", "no")
+AI_MANAGE_OPEN_POSITIONS = os.getenv("AI_MANAGE_OPEN_POSITIONS", "1").strip().lower() not in ("0", "false", "no")
+
+# V5.8.46: persistent three-mode strategy selection (read-only by the engine).
+MODE_SETTINGS_PATH = Path(__file__).resolve().parent / "ai_settings.json"
+try:
+    _mode_cfg = json.loads(MODE_SETTINGS_PATH.read_text(encoding="utf-8"))
+except Exception:
+    _mode_cfg = {}
+TRADING_MODE = str(_mode_cfg.get("mode", "HYBRID")).upper()
+if TRADING_MODE not in {"LOCAL", "HYBRID", "AI"}:
+    TRADING_MODE = "HYBRID"
+AI_ENABLED = bool(_mode_cfg.get("enabled", AI_ENABLED)) and TRADING_MODE != "LOCAL"
+AI_MANAGE_OPEN_POSITIONS = bool(_mode_cfg.get("manage_open_positions", AI_MANAGE_OPEN_POSITIONS))
+MAX_DAILY_API_SPEND_USD = min(3.00, max(0.0, float(_mode_cfg.get("daily_budget_usd", MAX_DAILY_API_SPEND_USD))))
+MAX_API_SPEND_USD = min(5.00, max(0.0, float(_mode_cfg.get("lifetime_budget_usd", MAX_API_SPEND_USD))))
+MAX_OUTPUT_TOKENS = max(150, min(2000, int(_mode_cfg.get("max_output_tokens", MAX_OUTPUT_TOKENS))))
+MAX_API_CALLS_PER_HOUR = max(1, min(600, int(_mode_cfg.get("max_calls_per_hour", MAX_API_CALLS_PER_HOUR))))
+
+
+def get_model_pricing(model):
+    pricing = MODEL_PRICING.get(str(model).lower())
+    if pricing is None:
+        raise RuntimeError(f"No verified API price table for model {model!r}; add its official rates.")
+    return pricing
+
+def calculate_api_cost(model, input_tokens, output_tokens, cached_input_tokens=0):
+    rates = get_model_pricing(model)
+    cached = max(0, min(int(input_tokens), int(cached_input_tokens or 0)))
+    uncached = max(0, int(input_tokens) - cached)
+    output = max(0, int(output_tokens))
+    return (uncached*rates["input"] + cached*rates["cached_input"] + output*rates["output"]) / 1_000_000
+DB_PATH = Path(os.getenv("DB_PATH", "paper_trading.sqlite3"))
+BASE_URL = BYBIT_BASE_URL + "/v5/market/kline"
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
+
+client = OpenAI() if AI_ENABLED and OpenAI is not None else None  # No client/API setup in LOCAL or disabled-AI mode.
+db_connection = None
+
+def db():
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    con.execute("""CREATE TABLE IF NOT EXISTS state (
+        symbol TEXT PRIMARY KEY, cash REAL NOT NULL, qty REAL NOT NULL,
+        entry REAL, stop REAL, target REAL, last_candle INTEGER
+    )""")
+    # Backward-compatible columns for existing V5.6 databases.
+    cols = {r[1] for r in con.execute("PRAGMA table_info(state)")}
+    for name, decl in [("margin", "REAL DEFAULT 0"), ("leverage", "REAL DEFAULT 1"),
+                       ("entry_fee", "REAL DEFAULT 0"), ("direction", "TEXT DEFAULT 'LONG'"), ("initial_stop", "REAL"),
+                       ("tp_activated", "INTEGER DEFAULT 0"), ("entry_ts", "TEXT"),
+                       ("entry_build_version", "TEXT"), ("entry_confidence", "REAL"),
+                       ("entry_gate_reason", "TEXT"), ("entry_rationale", "TEXT"),
+                       ("entry_analysis_json", "TEXT"), ("mfe_r", "REAL DEFAULT 0"),
+                       ("mae_r", "REAL DEFAULT 0"), ("mfe_pct", "REAL DEFAULT 0"),
+                       ("mae_pct", "REAL DEFAULT 0"), ("entry_quality_score", "REAL"),
+                       ("entry_quality_json", "TEXT"), ("entry_regime", "TEXT"),
+                       ("entry_rsi", "REAL"), ("portfolio_risk_pct_at_entry", "REAL")]:
+        if name not in cols:
+            con.execute(f"ALTER TABLE state ADD COLUMN {name} {decl}")
+    con.execute("UPDATE state SET initial_stop=stop WHERE qty>0 AND initial_stop IS NULL")
+    con.execute("UPDATE state SET mfe_r=COALESCE(mfe_r,0),mae_r=COALESCE(mae_r,0),mfe_pct=COALESCE(mfe_pct,0),mae_pct=COALESCE(mae_pct,0)")
+    con.execute("""CREATE TABLE IF NOT EXISTS portfolio (
+        id INTEGER PRIMARY KEY CHECK(id=1), cash REAL NOT NULL,
+        starting_capital REAL NOT NULL
+    )""")
+    con.execute("""CREATE TABLE IF NOT EXISTS decisions (
+        ts TEXT, symbol TEXT, action TEXT, confidence REAL, reason TEXT,
+        price REAL, stop REAL, target REAL, equity REAL
+    )""")
+    con.execute("""CREATE TABLE IF NOT EXISTS trades (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT, entry_ts TEXT,
+        exit_ts TEXT, entry REAL, exit REAL, qty REAL, pnl REAL, reason TEXT, direction TEXT DEFAULT 'LONG',
+        entry_stop REAL, initial_stop REAL, target REAL, margin REAL, leverage REAL,
+        entry_fee REAL, exit_fee REAL, tp_activated INTEGER DEFAULT 0, liquidation_price REAL,
+        entry_build_version TEXT, entry_confidence REAL, entry_gate_reason TEXT,
+        entry_rationale TEXT, entry_analysis_json TEXT, mfe_r REAL DEFAULT 0, mae_r REAL DEFAULT 0,
+        mfe_pct REAL DEFAULT 0, mae_pct REAL DEFAULT 0, entry_quality_score REAL,
+        entry_quality_json TEXT, entry_regime TEXT, entry_rsi REAL, portfolio_risk_pct_at_entry REAL
+    )""")
+    # V5.8.58: persistent 30-minute re-entry cooldown after every closed trade.
+    con.execute("""CREATE TABLE IF NOT EXISTS entry_cooldowns (
+        symbol TEXT PRIMARY KEY, closed_at TEXT NOT NULL, cooldown_until TEXT NOT NULL,
+        close_reason TEXT, pnl REAL
+    )""")
+    con.execute("""CREATE TABLE IF NOT EXISTS market_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, symbol TEXT, price REAL,
+        ema20 REAL, ema50 REAL, ema200 REAL, rsi REAL, adx REAL, macd_hist REAL,
+        atr REAL, volume_ratio REAL, support_20 REAL, resistance_20 REAL,
+        action TEXT, confidence REAL, gate_passed INTEGER, gate_reason TEXT,
+        position_direction TEXT, rationale TEXT
+    )""")
+    con.execute("""CREATE TABLE IF NOT EXISTS market_candles (
+        symbol TEXT NOT NULL, candle_ts TEXT NOT NULL, open REAL, high REAL, low REAL,
+        close REAL, volume REAL, PRIMARY KEY(symbol,candle_ts)
+    )""")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_market_candles_ts ON market_candles(candle_ts)")
+    con.execute("""CREATE TABLE IF NOT EXISTS trade_ohlc_bars (
+        symbol TEXT NOT NULL, candle_ts TEXT NOT NULL, open REAL, high REAL, low REAL, close REAL,
+        PRIMARY KEY(symbol,candle_ts)
+    )""")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_trade_ohlc_ts ON trade_ohlc_bars(symbol,candle_ts)")
+    con.execute("""CREATE TABLE IF NOT EXISTS agent_reviews (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, symbol TEXT NOT NULL,
+        direction TEXT NOT NULL, agent_name TEXT NOT NULL, status TEXT, score REAL, detail_json TEXT
+    )""")
+    con.execute("""CREATE TABLE IF NOT EXISTS api_usage (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, model TEXT,
+        input_tokens INTEGER, output_tokens INTEGER, cost_usd REAL,
+        cached_input_tokens INTEGER DEFAULT 0, reasoning_tokens INTEGER DEFAULT 0
+    )""")
+    con.execute("""CREATE TABLE IF NOT EXISTS api_budget_reservations (
+        id TEXT PRIMARY KEY, ts TEXT NOT NULL, day_utc TEXT NOT NULL, reserved_usd REAL NOT NULL
+    )""")
+    con.execute("""CREATE TABLE IF NOT EXISTS manual_close_requests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'PENDING',
+        result TEXT
+    )""")
+    # V5.8.71: persist Bybit isolated liquidation-risk snapshots and closed-trade LIQ history.
+    con.execute("""CREATE TABLE IF NOT EXISTS position_risk (
+        symbol TEXT PRIMARY KEY,
+        updated_at TEXT NOT NULL,
+        mark_price REAL,
+        liquidation_price REAL,
+        mmr REAL,
+        mm_deduction REAL,
+        risk_limit_value REAL,
+        risk_lower_limit REAL,
+        risk_tier_id INTEGER,
+        max_leverage REAL,
+        distance_pct REAL,
+        status TEXT NOT NULL,
+        detail TEXT
+    )""")
+    usage_cols = {r[1] for r in con.execute("PRAGMA table_info(api_usage)")}
+    for name, decl in [("cached_input_tokens", "INTEGER DEFAULT 0"), ("reasoning_tokens", "INTEGER DEFAULT 0")]:
+        if name not in usage_cols:
+            con.execute(f"ALTER TABLE api_usage ADD COLUMN {name} {decl}")
+    # Reprice old records using their recorded token counts. Old cached-token counts are unknown,
+    # so they are conservatively treated as uncached.
+    for usage_row in con.execute("SELECT id, model, input_tokens, output_tokens FROM api_usage").fetchall():
+        try:
+            corrected = calculate_api_cost(usage_row["model"], usage_row["input_tokens"] or 0,
+                                           usage_row["output_tokens"] or 0, 0)
+            con.execute("UPDATE api_usage SET cost_usd=? WHERE id=?", (corrected, usage_row["id"]))
+        except RuntimeError:
+            logging.warning("No verified pricing for historical model %s; preserving stored cost", usage_row["model"])
+    trade_cols = {r[1] for r in con.execute("PRAGMA table_info(trades)")}
+    if "direction" not in trade_cols:
+        con.execute("ALTER TABLE trades ADD COLUMN direction TEXT DEFAULT 'LONG'")
+    for name, decl in [
+        ("entry_stop", "REAL"), ("initial_stop", "REAL"), ("target", "REAL"),
+        ("margin", "REAL"), ("leverage", "REAL"), ("entry_fee", "REAL"),
+        ("exit_fee", "REAL"), ("tp_activated", "INTEGER DEFAULT 0"), ("liquidation_price", "REAL"),
+        ("entry_build_version", "TEXT"), ("entry_confidence", "REAL"),
+        ("entry_gate_reason", "TEXT"), ("entry_rationale", "TEXT"),
+        ("entry_analysis_json", "TEXT"), ("mfe_r", "REAL"), ("mae_r", "REAL"),
+        ("mfe_pct", "REAL"), ("mae_pct", "REAL"), ("entry_quality_score", "REAL"),
+        ("entry_quality_json", "TEXT"), ("entry_regime", "TEXT"), ("entry_rsi", "REAL"),
+        ("portfolio_risk_pct_at_entry", "REAL")
+    ]:
+        if name not in trade_cols:
+            con.execute(f"ALTER TABLE trades ADD COLUMN {name} {decl}")
+    for s in SYMBOLS:
+        con.execute("INSERT OR IGNORE INTO state(symbol,cash,qty,entry,stop,target,last_candle,margin,leverage,entry_fee) "
+                    "VALUES (?,0,0,NULL,NULL,NULL,NULL,0,1,0)", (s,))
+    # Initialize one shared wallet exactly once. Carry forward existing open paper positions
+    # at their current notional as 1x margin; discard duplicated per-symbol seed cash.
+    if con.execute("SELECT 1 FROM portfolio WHERE id=1").fetchone() is None:
+        opened = con.execute("SELECT symbol,qty,entry FROM state WHERE qty>0").fetchall()
+        used_margin = 0.0
+        for row in opened:
+            m = float(row["qty"] or 0) * float(row["entry"] or 0)
+            used_margin += m
+            con.execute("UPDATE state SET margin=?,leverage=1,entry_fee=? WHERE symbol=?",
+                        (m, m*BYBIT_TAKER_FEE_RATE, row["symbol"]))
+        wallet_cash = max(0.0, START_BALANCE - used_margin - used_margin*BYBIT_TAKER_FEE_RATE)
+        con.execute("INSERT INTO portfolio(id,cash,starting_capital) VALUES(1,?,?)",
+                    (wallet_cash, START_BALANCE))
+        logging.warning("Shared portfolio initialized: %.2f USDT; migrated open margin %.2f USDT. Per-symbol duplicate balances were not added.",
+                        START_BALANCE, used_margin)
+    # One-time fee migration for currently open positions from legacy 0.10% to Bybit VIP0 taker 0.055%.
+    con.execute("CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    fee_migrated = con.execute("SELECT value FROM app_meta WHERE key='bybit_vip0_fee_migration_v1'").fetchone()
+    if fee_migrated is None:
+        wallet = float(con.execute("SELECT cash FROM portfolio WHERE id=1").fetchone()["cash"])
+        open_rows = con.execute("SELECT symbol,qty,entry,entry_fee FROM state WHERE qty>0").fetchall()
+        for pos in open_rows:
+            old_fee = float(pos["entry_fee"] or 0)
+            new_fee = float(pos["qty"] or 0) * float(pos["entry"] or 0) * BYBIT_TAKER_FEE_RATE
+            wallet += old_fee - new_fee
+            con.execute("UPDATE state SET entry_fee=? WHERE symbol=?", (new_fee, pos["symbol"]))
+        con.execute("UPDATE portfolio SET cash=? WHERE id=1", (wallet,))
+        con.execute("INSERT INTO app_meta(key,value) VALUES('bybit_vip0_fee_migration_v1','done')")
+        logging.warning("Migrated open-position entry fees to Bybit VIP0 taker %.4f%%", BYBIT_TAKER_FEE_RATE*100)
+    con.commit()
+    return con
+
+def _reserve_bybit_request_slot():
+    """Schedule a globally rate-limited request without serializing network I/O.
+
+    Worker threads receive spaced start slots, then perform independent HTTP calls
+    concurrently. This keeps Bybit request pacing bounded while avoiding the old
+    lock-held-during-network behavior that made the market scan effectively serial.
+    """
+    global _bybit_next_request_at
+    with _bybit_request_lock:
+        now = time.monotonic()
+        scheduled = max(now, _bybit_next_request_at)
+        _bybit_next_request_at = scheduled + BYBIT_MIN_REQUEST_INTERVAL
+    delay = scheduled - time.monotonic()
+    if delay > 0:
+        time.sleep(delay)
+
+
+def _bybit_get(path, params=None, timeout=20):
+    """Rate-limited concurrent public GET with kline cache and retry/backoff."""
+    params = params or {}
+    is_kline = path.endswith("/kline")
+    cache_key = (path, tuple(sorted((str(k), str(v)) for k, v in params.items())))
+    now = time.time()
+    if is_kline:
+        cached = _bybit_kline_cache.get(cache_key)
+        if cached and now - cached[0] < BYBIT_KLINE_CACHE_SECONDS:
+            return cached[1]
+    last_error = None
+    for attempt in range(5):
+        try:
+            _reserve_bybit_request_slot()
+            response = requests.get(BYBIT_BASE_URL + path, params=params, timeout=timeout)
+            if response.status_code == 429:
+                retry_after = response.headers.get("Retry-After")
+                delay = float(retry_after) if retry_after else min(30.0, 1.0 * (2 ** attempt))
+                last_error = RuntimeError("Bybit HTTP 429 rate limit")
+                time.sleep(max(1.0, delay))
+                continue
+            response.raise_for_status()
+            payload = response.json()
+            code = payload.get("retCode")
+            if code == 10006:
+                last_error = RuntimeError(f"Bybit API error 10006: {payload.get('retMsg')}")
+                time.sleep(min(30.0, 1.5 * (2 ** attempt)))
+                continue
+            if code != 0:
+                raise RuntimeError(f"Bybit API error {code}: {payload.get('retMsg')}")
+            result = payload.get("result", {})
+            if is_kline:
+                _bybit_kline_cache[cache_key] = (time.time(), result)
+                # Bound memory during long-running scans.
+                if len(_bybit_kline_cache) > 5000:
+                    cutoff = time.time() - BYBIT_KLINE_CACHE_SECONDS
+                    for key in list(_bybit_kline_cache):
+                        if _bybit_kline_cache[key][0] < cutoff:
+                            _bybit_kline_cache.pop(key, None)
+            return result
+        except (requests.RequestException, ValueError) as exc:
+            last_error = exc
+            if attempt < 4:
+                time.sleep(min(20.0, 0.75 * (2 ** attempt)))
+    raise RuntimeError(f"Bybit request failed after retries: {last_error}")
+
+
+def refresh_bybit_universe(force=False):
+    """Discover active Bybit USDT perpetuals and retain each symbol's size constraints."""
+    global SYMBOLS, _universe_loaded_at, _instrument_size_rules
+    if SYMBOLS and not force and time.time() - _universe_loaded_at < UNIVERSE_REFRESH_SECONDS:
+        return SYMBOLS
+    cursor, discovered = None, []
+    while True:
+        params = {"category": "linear", "limit": 1000, "settleCoin": "USDT"}
+        if cursor:
+            params["cursor"] = cursor
+        result = _bybit_get("/v5/market/instruments-info", params)
+        for item in result.get("list", []):
+            if (item.get("status") == "Trading" and item.get("quoteCoin") == "USDT"
+                    and item.get("settleCoin") == "USDT"
+                    and item.get("contractType") == "LinearPerpetual"):
+                symbol = item.get("symbol")
+                base = str(item.get("baseCoin") or (symbol[:-4] if symbol else "")).upper()
+                if symbol and base not in NON_CRYPTO_BASES:
+                    discovered.append(symbol)
+                    lot = item.get("lotSizeFilter") or {}
+                    try:
+                        _instrument_size_rules[symbol] = {
+                            "min_notional": float(lot.get("minNotionalValue") or 5.0),
+                            "min_qty": float(lot.get("minOrderQty") or 0.0),
+                            "qty_step": float(lot.get("qtyStep") or 0.0),
+                            "max_market_qty": float(lot.get("maxMktOrderQty") or 0.0),
+                        }
+                    except (TypeError, ValueError):
+                        _instrument_size_rules[symbol] = {
+                            "min_notional": 5.0, "min_qty": 0.0,
+                            "qty_step": 0.0, "max_market_qty": 0.0,
+                        }
+        cursor = result.get("nextPageCursor")
+        if not cursor:
+            break
+    SYMBOLS = sorted(set(x for x in discovered if x and x.endswith("USDT")))
+    if UNIVERSE_MAX_SYMBOLS > 0:
+        SYMBOLS = SYMBOLS[:UNIVERSE_MAX_SYMBOLS]
+    if not SYMBOLS:
+        raise RuntimeError("Bybit returned no active USDT linear perpetual instruments")
+    # State rows are created lazily when each market enters a scan batch; the full
+    # eligible universe is not inserted into the portfolio state table at startup.
+    _universe_loaded_at = time.time()
+    logging.info("Bybit universe refreshed: %s active crypto USDT perpetual contracts", len(SYMBOLS))
+    return SYMBOLS
+
+
+def configured_scan_universe():
+    """Return ALL eligible crypto perpetuals by default; narrow only on explicit request."""
+    try:
+        cfg = json.loads(_market_selection_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        cfg = {}
+    configured_mode = cfg.get("scan_mode")
+    mode = str(configured_mode or "").strip().upper()
+    valid_symbols = set(SYMBOLS)
+    # The dashboard's explicit ALL setting takes priority over a legacy SYMBOLS env list.
+    if mode == "ALL":
+        return "ALL", list(SYMBOLS)
+    if mode == "SELECTED":
+        selected = [str(x).upper() for x in cfg.get("symbols", []) if str(x).upper() in valid_symbols]
+        if selected:
+            return "SELECTED", selected
+        logging.warning("Market scan mode SELECTED has no valid symbols; falling back to ALL active crypto USDT perpetuals")
+        return "ALL", list(SYMBOLS)
+    if mode == "TOP_LIQUID":
+        logging.warning("Legacy TOP_LIQUID scan mode is deprecated; using ALL eligible crypto USDT perpetual markets")
+        return "ALL", list(SYMBOLS)
+    # Backward compatibility: a non-empty legacy SYMBOLS env var is an explicit
+    # whitelist only when the dashboard has not saved an ALL/SELECTED mode yet.
+    if REQUESTED_SYMBOLS:
+        requested = [x for x in REQUESTED_SYMBOLS if x in valid_symbols]
+        if requested:
+            if set(requested) == valid_symbols:
+                return "ALL", list(SYMBOLS)
+            return "SELECTED", requested
+    return "ALL", list(SYMBOLS)
+
+
+def write_scan_progress(mode, total, scanned, batch_size, complete, opened_count, ready_symbols=0):
+    """Atomically publish scanner progress for the dashboard; never touches trade state."""
+    global _scan_last_completed_at
+    now = datetime.now(timezone.utc).isoformat()
+    if complete:
+        _scan_last_completed_at = now
+    payload = {
+        "scan_mode": mode,
+        "scan_scope": "Visos aktyvios kripto USDT perpetual rinkos" if mode == "ALL" else
+                      "Tik pasirinktos aktyvios kripto USDT perpetual rinkos" if mode == "SELECTED" else
+                      "Visos aktyvios kripto USDT perpetual rinkos",
+        "total_symbols": int(total),
+        "scanned_symbols": int(scanned),
+        "last_batch_size": int(batch_size),
+        "last_batch_ready_symbols": int(ready_symbols),
+        "progress_pct": round((int(scanned) / int(total) * 100.0), 1) if total else 100.0,
+        "workers": int(ANALYSIS_WORKERS),
+        "batch_size": int(SCAN_BATCH_SIZE),
+        "pass_number": int(_scan_pass_number),
+        "pass_started_at": _scan_pass_started_at,
+        "last_cycle_completed_at": _scan_last_completed_at,
+        "updated_at": now,
+        "cycle_complete": bool(complete),
+        "open_positions": int(opened_count),
+        "max_open_positions": int(MAX_OPEN_POSITIONS),
+        "entry_capacity": "FULL" if int(opened_count) >= int(MAX_OPEN_POSITIONS) else "AVAILABLE",
+    }
+    try:
+        tmp = _scan_progress_file.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, _scan_progress_file)
+    except OSError as exc:
+        logging.warning("Could not publish market scan progress: %s", exc)
+
+
+def refresh_ticker_cache(force=False):
+    """Fetch Bybit last + mark prices together; liquidation must use Mark Price."""
+    global _ticker_cache, _ticker_mark_cache, _ticker_turnover, _ticker_cache_at
+    if _ticker_cache and not force and time.time() - _ticker_cache_at < TICKER_REFRESH_SECONDS:
+        return _ticker_cache
+    result = _bybit_get("/v5/market/tickers", {"category": "linear"})
+    rows = [r for r in result.get("list", []) if r.get("symbol") and r.get("lastPrice")]
+    _ticker_cache = {r["symbol"]: float(r["lastPrice"]) for r in rows}
+    _ticker_mark_cache = {
+        r["symbol"]: float(r["markPrice"])
+        for r in rows if r.get("markPrice") not in (None, "", "0")
+    }
+    _ticker_turnover = {r["symbol"]: float(r.get("turnover24h") or 0) for r in rows}
+    _ticker_cache_at = time.time()
+    return _ticker_cache
+
+
+def _bybit_interval(interval):
+    return {"15m":"15", "1h":"60", "4h":"240", "1d":"D", "1D":"D"}.get(str(interval), str(interval))
+
+
+def candles(symbol, interval=INTERVAL):
+    """Bybit linear perpetual OHLCV; only completed candles are returned."""
+    result = _bybit_get("/v5/market/kline", {
+        "category":"linear", "symbol":symbol, "interval":_bybit_interval(interval), "limit":300
+    })
+    raw = result.get("list", [])
+    if not raw:
+        raise RuntimeError(f"No Bybit candles for {symbol} {interval}")
+    df = pd.DataFrame(raw, columns=["open_time","open","high","low","close","volume","turnover"])
+    for col in ["open_time","open","high","low","close","volume","turnover"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.dropna().sort_values("open_time").reset_index(drop=True)
+    interval_ms = {"15m":900000,"1h":3600000,"4h":14400000,"1d":86400000,"1D":86400000}.get(str(interval),900000)
+    df["close_time"] = df["open_time"] + interval_ms - 1
+    df = df[df.close_time < int(time.time()*1000)].copy()
+    return df.reset_index(drop=True)
+
+
+def live_price(symbol):
+    prices = refresh_ticker_cache()
+    if symbol not in prices:
+        refresh_ticker_cache(force=True)
+    if symbol not in _ticker_cache:
+        raise RuntimeError(f"No Bybit ticker price for {symbol}")
+    return float(_ticker_cache[symbol])
+
+def live_mark_price(symbol):
+    """Return Bybit Mark Price. Never fall back to Last Price for liquidation checks."""
+    refresh_ticker_cache()
+    value = _ticker_mark_cache.get(symbol)
+    if value is None or value <= 0:
+        refresh_ticker_cache(force=True)
+        value = _ticker_mark_cache.get(symbol)
+    if value is None or value <= 0:
+        raise RuntimeError(f"Bybit Mark Price unavailable for {symbol}")
+    return float(value)
+
+
+def get_risk_limit_tiers(symbol, force=False):
+    """Fetch the public Bybit linear risk-limit tiers for one symbol and cache them."""
+    now = time.time()
+    cached = _risk_limit_cache.get(symbol)
+    if cached and not force and now - cached[0] < RISK_LIMIT_CACHE_SECONDS:
+        return cached[1]
+    cursor = None
+    raw_rows = []
+    for _ in range(20):
+        params = {"category": "linear", "symbol": symbol}
+        if cursor:
+            params["cursor"] = cursor
+        result = _bybit_get("/v5/market/risk-limit", params)
+        raw_rows.extend(result.get("list", []))
+        cursor = result.get("nextPageCursor")
+        if not cursor:
+            break
+    tiers = []
+    for item in raw_rows:
+        if str(item.get("symbol") or symbol).upper() != symbol.upper():
+            continue
+        try:
+            # Bybit's risk-limit endpoint expresses maintenanceMargin in percent (e.g. 0.5 = 0.5%).
+            raw_mmr = float(item["maintenanceMargin"])
+            mmr = raw_mmr / 100.0
+            tier = {
+                "id": int(item.get("id") or 0),
+                "risk_limit_value": float(item["riskLimitValue"]),
+                "mmr": mmr,
+                "mm_deduction": float(item.get("mmDeduction") or 0.0),
+                "max_leverage": float(item.get("maxLeverage") or 0.0),
+            }
+            if tier["risk_limit_value"] <= 0 or not (0 <= mmr < 1):
+                raise ValueError("Invalid Bybit risk-tier parameters")
+            tiers.append(tier)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError(f"Invalid Bybit risk-limit data for {symbol}: {exc}") from exc
+    tiers.sort(key=lambda x: x["risk_limit_value"])
+    if not tiers:
+        raise RuntimeError(f"Bybit returned no linear risk-limit tiers for {symbol}")
+    _risk_limit_cache[symbol] = (now, tiers)
+    return tiers
+
+
+def _tier_for_value(tiers, position_value):
+    lower = 0.0
+    for tier in tiers:
+        upper = float(tier["risk_limit_value"])
+        if position_value <= upper + max(1e-8, upper * 1e-10):
+            return tier, lower
+        lower = upper
+    raise RuntimeError(f"Position value {position_value:.8f} exceeds highest Bybit risk limit tier")
+
+
+def calculate_isolated_liquidation(symbol, direction, entry, qty, leverage, margin, mark_price):
+    """Bybit USDT-linear isolated liquidation estimate using live Mark Price + risk tier.
+
+    Bybit's current margin logic selects the risk tier dynamically from current
+    Mark-Price position value. This estimate uses that tier and is refreshed as
+    Mark Price changes. It is not a private account liquidation price.
+    """
+    direction = str(direction or "LONG").upper()
+    entry, qty, leverage, margin, mark_price = map(float, (entry, qty, leverage, margin, mark_price))
+    if direction not in ("LONG", "SHORT") or min(entry, qty, leverage, margin, mark_price) <= 0:
+        raise ValueError("Invalid position inputs for liquidation calculation")
+    tiers = get_risk_limit_tiers(symbol)
+    current_tier, current_lower = _tier_for_value(tiers, qty * mark_price)
+    initial_margin = entry * qty / leverage
+    extra_margin = margin - initial_margin
+    tolerance = max(0.01, initial_margin * 1e-4)
+    if extra_margin < -tolerance:
+        raise RuntimeError(
+            f"Stored margin ({margin:.6f}) is below entry notional/leverage ({initial_margin:.6f}); position state inconsistent"
+        )
+    extra_margin = max(0.0, extra_margin)
+    fee = BYBIT_TAKER_FEE_RATE
+
+    def candidate_for(tier):
+        mmr = float(tier["mmr"])
+        deduction = float(tier["mm_deduction"])
+        if direction == "LONG":
+            numerator = entry * qty - (entry * qty / leverage) - (extra_margin / (1.0 - fee)) - deduction
+            denominator = qty * (1.0 - mmr)
+        else:
+            numerator = entry * qty + (entry * qty / leverage) + (extra_margin / (1.0 + fee)) + deduction
+            denominator = qty * (1.0 + mmr)
+        if denominator <= 0:
+            raise RuntimeError("Invalid liquidation denominator")
+        result = numerator / denominator
+        if not (result > 0 and result < float("inf")):
+            raise RuntimeError("Invalid calculated liquidation price")
+        return result
+
+    # Bybit's current margin logic selects the risk tier dynamically from the
+    # current Mark-Price position value (qty * Mark Price), not from a guessed
+    # notional at the hypothetical liquidation price. Re-evaluating this on
+    # each mark-price update lets the tier change naturally as Mark Price moves.
+    chosen_tier, chosen_lower = current_tier, current_lower
+    tier_match = True
+    liq_price = candidate_for(chosen_tier)
+
+    if direction == "LONG":
+        distance_pct = (mark_price - liq_price) / mark_price * 100.0
+        stop_buffer_ok = True  # evaluated by caller where stop is available
+        liquidating = mark_price <= liq_price
+    else:
+        distance_pct = (liq_price - mark_price) / mark_price * 100.0
+        stop_buffer_ok = True
+        liquidating = mark_price >= liq_price
+
+    max_lev = float(chosen_tier.get("max_leverage") or 0)
+    if not tier_match:
+        status = "TIER_ESTIMATE"
+        detail = "Liquidation tier boundary could not be matched exactly; current Mark Price tier used."
+    elif liquidating:
+        status = "LIQUIDATING"
+        detail = "Mark Price has reached/passed the calculated liquidation threshold."
+    elif max_lev and leverage > max_lev + 1e-8:
+        status = "LEVERAGE_EXCEEDS_TIER_MAX"
+        detail = f"Position leverage {leverage:g}x exceeds selected Bybit tier maximum {max_lev:g}x."
+    elif distance_pct <= 1.0:
+        status = "CRITICAL"
+        detail = "Mark Price is within 1% of estimated liquidation price (internal PAPER warning band)."
+    elif distance_pct <= 3.0:
+        status = "HIGH"
+        detail = "Mark Price is within 3% of estimated liquidation price (internal PAPER warning band)."
+    elif distance_pct <= 7.0:
+        status = "WATCH"
+        detail = "Mark Price is within 7% of estimated liquidation price (internal PAPER warning band)."
+    else:
+        status = "SAFE"
+        detail = "Liquidation distance is above the internal PAPER warning bands."
+
+    return {
+        "mark_price": mark_price,
+        "liquidation_price": liq_price,
+        "mmr": float(chosen_tier["mmr"]),
+        "mm_deduction": float(chosen_tier["mm_deduction"]),
+        "risk_limit_value": float(chosen_tier["risk_limit_value"]),
+        "risk_lower_limit": float(chosen_lower),
+        "risk_tier_id": int(chosen_tier["id"]),
+        "max_leverage": max_lev,
+        "distance_pct": distance_pct,
+        "status": status,
+        "detail": detail,
+        "tier_match": tier_match,
+        "liquidating": liquidating,
+    }
+
+
+def update_position_risk(con, symbol, risk_info=None, error=None):
+    """Persist last risk snapshot; missing live data is explicit, never replaced with a guessed MMR."""
+    if risk_info is None:
+        con.execute("""INSERT INTO position_risk
+            (symbol,updated_at,mark_price,liquidation_price,mmr,mm_deduction,risk_limit_value,
+             risk_lower_limit,risk_tier_id,max_leverage,distance_pct,status,detail)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(symbol) DO UPDATE SET updated_at=excluded.updated_at,mark_price=excluded.mark_price,
+             liquidation_price=NULL,mmr=NULL,mm_deduction=NULL,risk_limit_value=NULL,risk_lower_limit=NULL,
+             risk_tier_id=NULL,max_leverage=NULL,distance_pct=NULL,status=excluded.status,detail=excluded.detail""",
+            (symbol, datetime.now(timezone.utc).isoformat(), None, None, None, None, None, None, None, None, None,
+             "DATA_UNAVAILABLE", str(error or "Bybit liquidation inputs unavailable")[:400]))
+    else:
+        con.execute("""INSERT INTO position_risk
+            (symbol,updated_at,mark_price,liquidation_price,mmr,mm_deduction,risk_limit_value,
+             risk_lower_limit,risk_tier_id,max_leverage,distance_pct,status,detail)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(symbol) DO UPDATE SET updated_at=excluded.updated_at,mark_price=excluded.mark_price,
+             liquidation_price=excluded.liquidation_price,mmr=excluded.mmr,mm_deduction=excluded.mm_deduction,
+             risk_limit_value=excluded.risk_limit_value,risk_lower_limit=excluded.risk_lower_limit,
+             risk_tier_id=excluded.risk_tier_id,max_leverage=excluded.max_leverage,distance_pct=excluded.distance_pct,
+             status=excluded.status,detail=excluded.detail""",
+            (symbol, datetime.now(timezone.utc).isoformat(), risk_info["mark_price"], risk_info["liquidation_price"],
+             risk_info["mmr"], risk_info["mm_deduction"], risk_info["risk_limit_value"],
+             risk_info["risk_lower_limit"], risk_info["risk_tier_id"], risk_info["max_leverage"],
+             risk_info["distance_pct"], risk_info["status"], risk_info["detail"][:400]))
+    con.commit()
+
+
+def liquidation_stop_is_safe(direction, stop_price, liquidation_price, entry_price):
+    """Require the protective stop to sit at least the configured buffer before liquidation."""
+    direction = str(direction or "LONG").upper()
+    stop_price, liquidation_price, entry_price = map(float, (stop_price, liquidation_price, entry_price))
+    buffer = entry_price * LIQUIDATION_STOP_BUFFER_PCT / 100.0
+    if direction == "LONG":
+        return stop_price > liquidation_price + buffer
+    if direction == "SHORT":
+        return stop_price < liquidation_price - buffer
+    return False
+
+
+
+def features(df):
+    """Backward-compatible wrapper around the shared indicator implementation."""
+    return shared_indicators.compute_features(df)
+
+
+def higher_timeframe_context(symbol, reference_close_time):
+    """Use closed 1h and 4h as required entry context; 1D is optional broad context."""
+    context = {}
+    for tf in ("1h", "4h", "1d"):
+        try:
+            raw = candles(symbol, tf)
+            raw = raw[raw.close_time.astype("int64") <= int(reference_close_time)].copy()
+            feat = features(raw)
+            if len(feat) < 5:
+                raise RuntimeError(f"only {len(feat)} completed candles")
+            row = feat.iloc[-1]
+            numeric_fields = ("open", "high", "low", "close", "ema20", "ema50", "ema200",
+                              "rsi", "adx", "macd_hist", "atr", "support_20", "resistance_20")
+            context[tf] = {}
+            for field in numeric_fields:
+                try:
+                    value = float(row[field])
+                    context[tf][field] = round(value, 8) if np.isfinite(value) else None
+                except (KeyError, TypeError, ValueError):
+                    context[tf][field] = None
+            try:
+                volume = float(row["volume"])
+                volume_average = float(row["vol_sma20"])
+                context[tf]["volume_ratio"] = round(volume / max(volume_average, 1e-12), 4) if np.isfinite(volume) and np.isfinite(volume_average) else None
+            except (KeyError, TypeError, ValueError):
+                context[tf]["volume_ratio"] = None
+            context[tf]["trend"] = (
+                "BULLISH" if row.close > row.ema50 and row.ema20 > row.ema50 and row.macd_hist > 0
+                else "BEARISH" if row.close < row.ema50 and row.ema20 < row.ema50 and row.macd_hist < 0
+                else "MIXED"
+            )
+        except Exception as exc:
+            if tf == "1h":
+                raise RuntimeError(f"required 1h confirmation unavailable: {exc}")
+            context[tf] = {"trend": "UNAVAILABLE", "reason": str(exc)[:120]}
+    return context
+
+
+def prepare_symbol_market_data(symbol):
+    """Fetch and calculate one symbol's closed-candle packet for parallel scanning."""
+    try:
+        raw = candles(symbol)
+        frame = features(raw)
+        if len(frame) < 10:
+            return {"ok": False, "symbol": symbol, "error": f"only {len(frame)} completed 15m candles"}
+        reference_close_time = int(raw.iloc[-1].close_time)
+        mtf = None
+        mtf_error = None
+        try:
+            mtf = higher_timeframe_context(symbol, reference_close_time)
+        except Exception as exc:
+            mtf_error = str(exc)[:240]
+        last = frame.iloc[-1]
+        candle_ts = datetime.fromtimestamp(reference_close_time / 1000.0, tz=timezone.utc).isoformat()
+        lens_ohlc = {"open": float(last.open), "high": float(last.high),
+                     "low": float(last.low), "close": float(last.close)}
+        lens_features = {
+            "ema20": float(last.ema20), "ema50": float(last.ema50),
+            "rsi": float(last.rsi), "adx": float(last.adx),
+            "macd_hist": float(last.macd_hist), "atr": float(last.atr),
+            "volume_ratio": float(last.volume) / max(float(last.vol_sma20), 1e-12),
+            "support_20": float(last.support_20), "resistance_20": float(last.resistance_20),
+        }
+        # The same five LONG/SHORT confirmation filters are evaluated inside
+        # the worker thread, alongside candle/indicator and higher-TF preparation.
+        try:
+            lens_reviews = strategy_forward.preview_signal_lenses(
+                symbol, candle_ts, lens_ohlc, lens_features, mtf or {}
+            )
+        except Exception as lens_error:
+            # Keep scanning/recording the market, but fresh entries fail closed
+            # because an unavailable confirmation packet cannot authorize a trade.
+            logging.warning("%s parallel signal-confirmation preview unavailable; entries will be blocked: %s", symbol, lens_error)
+            lens_reviews = []
+            lens_error_text = str(lens_error)[:200]
+        else:
+            lens_error_text = None
+        return {
+            "ok": True, "symbol": symbol, "raw": raw, "frame": frame,
+            "candle_id": int(raw.iloc[-1].open_time), "mtf": mtf,
+            "mtf_error": mtf_error, "lens_reviews": lens_reviews,
+            "lens_error": lens_error_text,
+        }
+    except Exception as exc:
+        return {"ok": False, "symbol": symbol, "error": str(exc)[:300]}
+
+
+def prepare_market_scan_parallel(symbols):
+    """Prepare selected symbols concurrently; DB writes/trade execution stay serial."""
+    symbols = list(dict.fromkeys(str(x).upper() for x in symbols if x))
+    if not symbols:
+        return {}
+    workers = min(ANALYSIS_WORKERS, len(symbols))
+    packets = {}
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="market-scan") as pool:
+        futures = {pool.submit(prepare_symbol_market_data, symbol): symbol for symbol in symbols}
+        for future in as_completed(futures):
+            symbol = futures[future]
+            try:
+                packets[symbol] = future.result()
+            except Exception as exc:
+                packets[symbol] = {"ok": False, "symbol": symbol, "error": str(exc)[:300]}
+    ready = sum(1 for packet in packets.values() if packet.get("ok"))
+    logging.info("PARALLEL MARKET SCAN | ready=%s/%s symbols | workers=%s | scope=selected markets + open positions",
+                 ready, len(symbols), workers)
+    return packets
+
+
+def reserve_api_budget(estimated_cost):
+    """Atomically reserve worst-case cost before an API call (safe across restarts/processes)."""
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    day = now.date().isoformat()
+    reservation_id = uuid.uuid4().hex
+    con = db_connection
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        # Abandoned reservations expire after 20 minutes; normal API calls time out much sooner.
+        con.execute("DELETE FROM api_budget_reservations WHERE datetime(ts) < datetime('now','-20 minutes')")
+        spent_total = float(con.execute("SELECT COALESCE(SUM(cost_usd),0) FROM api_usage").fetchone()[0] or 0)
+        spent_day = float(con.execute("SELECT COALESCE(SUM(cost_usd),0) FROM api_usage WHERE date(ts)=?", (day,)).fetchone()[0] or 0)
+        reserved_total = float(con.execute("SELECT COALESCE(SUM(reserved_usd),0) FROM api_budget_reservations").fetchone()[0] or 0)
+        reserved_day = float(con.execute("SELECT COALESCE(SUM(reserved_usd),0) FROM api_budget_reservations WHERE day_utc=?", (day,)).fetchone()[0] or 0)
+        calls_hour = int(con.execute("SELECT COUNT(*) FROM api_usage WHERE datetime(ts)>=datetime('now','-1 hour')").fetchone()[0] or 0)
+        calls_reserved = int(con.execute("SELECT COUNT(*) FROM api_budget_reservations WHERE datetime(ts)>=datetime('now','-1 hour')").fetchone()[0] or 0)
+        if calls_hour + calls_reserved >= MAX_API_CALLS_PER_HOUR:
+            con.rollback()
+            return None, f"Hourly AI request cap reached ({calls_hour + calls_reserved}/{MAX_API_CALLS_PER_HOUR})"
+        if spent_total + reserved_total + estimated_cost > MAX_API_SPEND_USD + 1e-12:
+            con.rollback()
+            return None, f"Lifetime API budget cap reached (${spent_total + reserved_total:.4f}/${MAX_API_SPEND_USD:.2f})"
+        if spent_day + reserved_day + estimated_cost > MAX_DAILY_API_SPEND_USD + 1e-12:
+            con.rollback()
+            return None, f"Daily API budget cap reached (${spent_day + reserved_day:.4f}/${MAX_DAILY_API_SPEND_USD:.2f} UTC)"
+        con.execute("INSERT INTO api_budget_reservations(id,ts,day_utc,reserved_usd) VALUES(?,?,?,?)",
+                    (reservation_id, now_iso, day, float(estimated_cost)))
+        con.commit()
+        return reservation_id, None
+    except Exception:
+        con.rollback()
+        raise
+
+
+def release_api_budget(reservation_id):
+    if reservation_id:
+        db_connection.execute("DELETE FROM api_budget_reservations WHERE id=?", (reservation_id,))
+        db_connection.commit()
+
+
+def ask_ai(symbol, d, position, mtf, lens_reviews=None):
+
+    x = d.tail(12)
+    latest = x.iloc[-1]
+    pos = None
+    if position and float(position.get("qty") or 0) > 0:
+        pos = {k: position.get(k) for k in ("direction", "entry", "stop", "target", "margin", "leverage", "qty", "initial_stop", "tp_activated")}
+    snapshot = {
+        "symbol": symbol, "timeframe": "15m", "higher_timeframes": mtf, "position": pos,
+        "signal_confirmations": [
+            {"filter": str(x.get("lens_key", "")), "direction": str(x.get("direction", "")),
+             "result": "PASS" if x.get("passed") else "REJECT", "score": x.get("score"),
+             "timeframes": (x.get("metrics") or {}).get("timeframes", {}),
+             "reason": str(x.get("reason", ""))[:240]}
+            for x in (lens_reviews or [])
+        ],
+        "latest": {k: round(float(latest[k]), 8) for k in
+                   ["open","high","low","close","volume","ema20","ema50","ema200","sma20","sma50","sma200","vwap","rsi","atr","adx","macd_hist","vol_sma20","support_20","resistance_20",
+                    "stoch_rsi","cci","roc","bb_upper","bb_lower","mfi","cmf","ichimoku_tenkan","ichimoku_kijun","ichimoku_span_a","ichimoku_span_b","supertrend","psar_proxy",
+                    "bullish_engulfing","bearish_engulfing","pin_bar_bull","pin_bar_bear","doji","inside_bar"]},
+        "recent_candles": [{"o":round(float(r.open),8),"h":round(float(r.high),8),"l":round(float(r.low),8),"c":round(float(r.close),8),"v":round(float(r.volume),4)} for r in x.tail(5).itertuples()],
+    }
+    instructions = (
+         "You are a cautious crypto analyst for a PAPER-TRADING experiment using Bybit USDT linear perpetual market data. "
+         "The simulator supports LONG and SHORT paper positions; no live orders. Analyze only supplied completed candles. "
+         "Use a single multi-timeframe view: 15m for entry timing, the last CLOSED 1h candle for directional confirmation, and the last CLOSED 4h candle for the broader regime. 1D is optional broad context. "
+        "A BUY requires 1h BULLISH; a SELL requires 1h BEARISH. If 4h is available and clearly opposes 1h, choose HOLD or materially reduce confidence. "
+        "If 4h or 1D data is unavailable, state that explicitly and reduce confidence; never invent a timeframe value. "
+        "Explicitly explain whether 15m, 1h and 4h are aligned, mixed or conflicting, and which timeframe is the main blocker. "
+        "Avoid only exhausted entries: do not SELL when RSI<=25 or BUY when RSI>=75. "
+        "Treat price within 0.25 ATR of the opposing 20-candle level as a caution, not a blanket 0.6 ATR ban. "
+        "A 2-of-3 alignment across price-vs-EMA20, EMA20-vs-EMA50 and MACD is acceptable; do not require all three. "
+        "ADX below 12 or volume below 0.20x reduces confidence substantially; it is not by itself a reason to ignore otherwise clear price action. "
+        "For an open position, treat repeated reversal evidence as actionable: if price reclaims EMA20 against the position "
+        "and MACD flips against it, seriously consider EXIT or a tighter protective stop. RSI extremes alone are warnings, not exits. "
+        "In this SAME response (one API call), first form a provisional view, then CHALLENGE it: state the strongest opposing evidence, "
+        "check late-entry risk, support/resistance, trend, momentum, volume and extension. Do not defend the first idea. "
+        "Choose HOLD when the 1h direction is opposite, the move is clearly exhausted, or the counter-case is genuinely strong. "
+        "Do not choose HOLD solely because one of the three 15m alignment indicators lags; weigh the full evidence and may choose a lower confidence. "
+        "You are also given independent LONG/SHORT signal-confirmation lenses (Trend Alignment, Momentum + Volume, EMA20 Pullback, Breakout Confirmation, Anti-Exhaustion), each evaluated with 15m + 1h + 4h metrics. "
+        "Use PASS/REJECT outcomes, timeframe summaries and reasons as secondary evidence in your analysis; several REJECT results are a caution, not an automatic veto, and PASS is not a profit guarantee. "
+        "Explicitly mention the strongest confirmation and the most important blocker when relevant. "
+        "Confidence measures evidence quality, NOT win probability. Never invent data or levels. "
+        "Be concise: rationale max 2 short sentences; challenge, counter_case and invalidation max 1 short sentence each. "
+        "Return one valid JSON object with keys action, confidence, rationale, challenge, counter_case, invalidation, "
+        "stop_atr, target_r, update_action, new_stop, new_target. "
+        "action must be BUY, SELL, HOLD, or UPDATE. BUY means bullish LONG opportunity; SELL means bearish SHORT opportunity. "
+        "When flat, BUY/SELL may open a position. When holding LONG, SELL means reverse: close LONG then open SHORT; BUY is not an add-on. "
+        "When holding SHORT, BUY means reverse: close SHORT then open LONG; SELL is not an add-on. "
+        "HOLD means no change. UPDATE means review the existing position only; update_action must be HOLD, EXIT, ADJUST_SL, or ADJUST_TP. "
+        "For ADJUST_SL/ADJUST_TP provide a price in new_stop/new_target; only recommend a protective change that does not widen risk. "
+        "If position.tp_activated is 1, the original TP was reached: the stop is already at fee-adjusted breakeven. "
+        "In this phase, evaluate trend continuation and, when justified, set update_action=ADJUST_TP with a farther target "
+        "(LONG: above current price and above prior target if present; SHORT: below current price and below prior target if present). "
+        "If continuation is weak, keep update_action=HOLD or EXIT; never move the protective stop away from breakeven. "
+        "confidence is 0..1; stop_atr 1..3; target_r 1.5..4. Do not promise profit."
+    )
+    input_text = "Return the answer as a single valid JSON object.\n" + json.dumps(snapshot, separators=(",", ":"))
+    estimated_input_tokens = max(600, len(instructions) + len(input_text))
+    # Conservative preflight estimate assumes uncached input.
+    rates = get_model_pricing(MODEL)
+    estimated_cost = (estimated_input_tokens*rates["input"] + MAX_OUTPUT_TOKENS*rates["output"])/1_000_000
+    if not AI_ENABLED:
+        return {"action":"HOLD","confidence":0.0,"stop_atr":1.5,"target_r":2.0,"update_action":"HOLD","rationale":"OpenAI analysis disabled in AI settings; local PAPER safeguards remain active"}
+    if client is None:
+        return {"action":"HOLD","confidence":0.0,"stop_atr":1.5,"target_r":2.0,"update_action":"HOLD","rationale":"OpenAI SDK unavailable; local PAPER safeguards remain active"}
+    if position and not AI_MANAGE_OPEN_POSITIONS:
+        return {"action":"HOLD","confidence":0.0,"stop_atr":1.5,"target_r":2.0,"update_action":"HOLD","rationale":"AI position management disabled in AI settings"}
+    reservation_id, budget_error = reserve_api_budget(estimated_cost)
+    if not reservation_id:
+        logging.warning("%s: %s; AI call skipped safely.", symbol, budget_error)
+        return {"action":"HOLD","confidence":0.0,"stop_atr":1.5,"target_r":2.0,
+                "update_action":"HOLD","rationale":budget_error + "; safe HOLD"}
+    try:
+        response = client.responses.create(model=MODEL,store=False,
+            reasoning={"effort":os.getenv("OPENAI_REASONING_EFFORT","low")},
+            max_output_tokens=MAX_OUTPUT_TOKENS,text={"format":{"type":"json_object"}},
+            instructions=instructions,input=input_text)
+        usage=getattr(response,"usage",None)
+        input_tokens=int(getattr(usage,"input_tokens",estimated_input_tokens) or estimated_input_tokens)
+        output_tokens=int(getattr(usage,"output_tokens",0) or 0)
+        input_details=getattr(usage,"input_tokens_details",None)
+        output_details=getattr(usage,"output_tokens_details",None)
+        cached_input_tokens=int(getattr(input_details,"cached_tokens",0) or 0)
+        reasoning_tokens=int(getattr(output_details,"reasoning_tokens",0) or 0)
+        cost=calculate_api_cost(MODEL,input_tokens,output_tokens,cached_input_tokens)
+        db_connection.execute("BEGIN IMMEDIATE")
+        db_connection.execute(
+            """INSERT INTO api_usage(ts,model,input_tokens,output_tokens,cost_usd,cached_input_tokens,reasoning_tokens)
+               VALUES(?,?,?,?,?,?,?)""",
+            (datetime.now(timezone.utc).isoformat(),MODEL,input_tokens,output_tokens,cost,cached_input_tokens,reasoning_tokens)
+        )
+        db_connection.execute("DELETE FROM api_budget_reservations WHERE id=?", (reservation_id,))
+        db_connection.commit()
+        reservation_id = None
+        if cost > estimated_cost + 1e-9:
+            logging.error("API call actual cost $%.6f exceeded reserved estimate $%.6f; future calls will be capped using actual spend.", cost, estimated_cost)
+    except Exception:
+        release_api_budget(reservation_id)
+        raise
+    text_out=(response.output_text or "").strip()
+    response_status=str(getattr(response,"status","unknown"))
+    if not text_out:
+        details=getattr(response,"incomplete_details",None)
+        reason=getattr(details,"reason",None) if details else None
+        logging.warning("%s: empty AI response; status=%s incomplete_reason=%s; safe HOLD",
+                        symbol,response_status,reason)
+        return {"action":"HOLD","confidence":0.0,"stop_atr":1.5,"target_r":2.0,
+                "update_action":"HOLD","rationale":f"AI response empty ({response_status}/{reason}); safe HOLD"}
+    # Tolerate harmless markdown fences or surrounding text while still requiring a valid JSON object.
+    cleaned=text_out.strip()
+    cleaned=re.sub(r"^```(?:json)?\\s*","",cleaned,flags=re.IGNORECASE)
+    cleaned=re.sub(r"\\s*```$","",cleaned)
+    try:
+        obj=json.loads(cleaned)
+    except (json.JSONDecodeError,TypeError):
+        match=re.search(r"\\{.*\\}",cleaned,re.DOTALL)
+        try:
+            obj=json.loads(match.group(0)) if match else None
+        except (json.JSONDecodeError,TypeError):
+            obj=None
+        if not isinstance(obj,dict):
+            details=getattr(response,"incomplete_details",None)
+            reason=getattr(details,"reason",None) if details else None
+            logging.warning("%s: invalid AI JSON; status=%s incomplete_reason=%s output_tokens=%s preview=%r; safe HOLD",
+                            symbol,response_status,reason,output_tokens,cleaned[:240])
+            return {"action":"HOLD","confidence":0.0,"stop_atr":1.5,"target_r":2.0,
+                    "update_action":"HOLD","rationale":f"Invalid AI JSON ({response_status}/{reason}); safe HOLD"}
+    action=str(obj.get("action","HOLD")).upper()
+    if action not in {"BUY","SELL","HOLD","UPDATE"}: action="HOLD"
+    obj["action"]=action
+    obj["confidence"]=float(np.clip(float(obj.get("confidence",0)),0,1))
+    obj["stop_atr"]=float(np.clip(float(obj.get("stop_atr",1.5)),1,3))
+    obj["target_r"]=float(np.clip(float(obj.get("target_r",2)),1.5,4))
+    ua=str(obj.get("update_action","HOLD")).upper()
+    obj["update_action"]=ua if ua in {"HOLD","EXIT","ADJUST_SL","ADJUST_TP"} else "HOLD"
+    for k in ("new_stop","new_target"):
+        try: obj[k]=float(obj[k]) if obj.get(k) is not None else None
+        except (TypeError,ValueError): obj[k]=None
+    rationale=str(obj.get("rationale","")).strip()
+    challenge=str(obj.get("challenge","")).strip()
+    counter_case=str(obj.get("counter_case","")).strip()
+    invalidation=str(obj.get("invalidation","")).strip()
+    audit_parts=[]
+    if challenge: audit_parts.append("AI CHALLENGE: "+challenge)
+    if counter_case: audit_parts.append("COUNTER-CASE: "+counter_case)
+    if invalidation: audit_parts.append("INVALIDATION: "+invalidation)
+    obj["challenge"]=challenge[:300]
+    obj["counter_case"]=counter_case[:300]
+    obj["invalidation"]=invalidation[:220]
+    obj["rationale"]=(rationale + (" | " + " | ".join(audit_parts) if audit_parts else ""))[:900]
+    return obj
+
+def lens_confirmation_gate(direction, lens_reviews, min_passes=None, symbol=None):
+    """Fail-closed direction-specific confirmation gate shared by every market."""
+    direction = str(direction or "").upper()
+    required = ENTRY_MIN_LENS_PASSES if min_passes is None else max(1, min(5, int(min_passes)))
+    relevant = [x for x in (lens_reviews or [])
+                if str(x.get("direction") or "").upper() == direction
+                and str(x.get("lens_key") or "") in ENTRY_LENS_KEYS]
+    by_key = {str(x.get("lens_key")): x for x in relevant}
+    missing = [key for key in ENTRY_LENS_KEYS if key not in by_key]
+    label = f"{symbol} " if symbol else ""
+    if missing:
+        return False, f"LENS {label}{direction}: incomplete confirmation packet ({5-len(missing)}/5); missing {', '.join(missing)}"
+    passed = sum(1 for key in ENTRY_LENS_KEYS if bool(by_key[key].get("passed")))
+    if passed < required:
+        rejects = [str(by_key[key].get("reason") or key) for key in ENTRY_LENS_KEYS if not bool(by_key[key].get("passed"))]
+        detail = "; ".join(rejects[:2])
+        return False, f"LENS {label}{direction}: {passed}/5 PASS; required >= {required}/5" + (f" | {detail}" if detail else "")
+    names = [key.replace("LENS_", "").replace("_", " ") for key in ENTRY_LENS_KEYS if bool(by_key[key].get("passed"))]
+    return True, f"LENS {label}{direction}: {passed}/5 PASS ({', '.join(names)})"
+
+
+def entry_gate(direction, last, confidence, mtf=None, lens_reviews=None, symbol=None, require_lens=True):
+    """Final PAPER entry safety gate; fresh entries require MTF + independent LENS confirmation."""
+    price=float(last.close); atr=max(float(last.atr),1e-12)
+    rsi=float(last.rsi); adx=float(last.adx); macd=float(last.macd_hist)
+    ema20=float(last.ema20); ema50=float(last.ema50)
+    volume_ratio=float(last.volume)/max(float(last.vol_sma20),1e-12)
+    support=float(last.support_20); resistance=float(last.resistance_20)
+    if confidence < 0.70: return False, f"confidence {confidence:.0%} < 70%"
+    mtf = mtf or {}
+    atr_pct = atr / max(price, 1e-12)
+    high_atr_pct = float(os.getenv("REGIME_HIGH_ATR_PCT", "0.035"))
+    sideways_adx = float(os.getenv("REGIME_SIDEWAYS_ADX", "14"))
+    if atr_pct >= high_atr_pct:
+        return False, f"HIGH_VOLATILITY regime: ATR/price {atr_pct:.2%} >= {high_atr_pct:.2%}"
+    if adx < sideways_adx:
+        return False, f"SIDEWAYS regime: ADX {adx:.1f} < {sideways_adx:.1f}"
+    expected = "BULLISH" if direction == "LONG" else "BEARISH"
+    trend_1h = mtf.get("1h", {}).get("trend")
+    if trend_1h != expected:
+        return False, f"1h trend is {trend_1h or 'MISSING'}, expected {expected}"
+    trend_4h = mtf.get("4h", {}).get("trend", "UNAVAILABLE")
+    if trend_4h in (None, "UNAVAILABLE", "UNKNOWN"):
+        return False, "4h confirmation unavailable; full 15m/1h/4h alignment required"
+    if trend_4h == "MIXED":
+        return False, "MIXED_TREND regime: 4h trend is MIXED; new entries paused"
+    if trend_4h not in ("UNAVAILABLE", expected):
+        return False, f"4h trend is {trend_4h}, conflicts with 1h {expected}"
+    if adx < 20:
+        if trend_4h != expected:
+            return False, f"WEAK_TREND regime: ADX {adx:.1f} < 20 and 4h trend is not aligned"
+        if confidence < 0.88:
+            return False, f"WEAK_TREND regime: confidence {confidence:.0%} < 88%"
+    if volume_ratio < 0.20: return False, f"weak volume {volume_ratio:.2f}x average < 0.20x"
+
+    if direction == "SHORT":
+        if rsi <= 25: return False, f"late SHORT: RSI {rsi:.1f} deeply oversold"
+        points=sum((price < ema20, ema20 < ema50, macd < 0))
+        if points < 2: return False, f"SHORT alignment only {points}/3; need 2/3"
+        support_gap=(price-support)/atr
+        if 0 <= support_gap < 0.25:
+            return False, f"too close to support ({support_gap:.2f} ATR)"
+    else:
+        if rsi >= 75: return False, f"late LONG: RSI {rsi:.1f} deeply overbought"
+        points=sum((price > ema20, ema20 > ema50, macd > 0))
+        if points < 2: return False, f"LONG alignment only {points}/3; need 2/3"
+        resistance_gap=(resistance-price)/atr
+        if 0 <= resistance_gap < 0.25:
+            return False, f"too close to resistance ({resistance_gap:.2f} ATR)"
+    if require_lens:
+        lens_ok, lens_reason = lens_confirmation_gate(direction, lens_reviews, symbol=symbol)
+        if not lens_ok:
+            return False, lens_reason
+        confirmation_text = f" | {lens_reason}"
+    else:
+        # Existing-position reversal can close risk; this path never authorizes
+        # an opposite new entry. Fresh opens below always require LENS.
+        confirmation_text = " | LENS bypassed for close-only reversal (no opposite entry)"
+    return True, f"passed: ADX {adx:.1f}, volume {volume_ratio:.2f}x, RSI {rsi:.1f}, alignment {points}/3{confirmation_text}"
+
+
+
+def portfolio_equity(con, price_map=None):
+    p = con.execute("SELECT cash FROM portfolio WHERE id=1").fetchone()
+    total = float(p["cash"])
+    rows = con.execute("SELECT symbol,qty,entry,margin,entry_fee,direction FROM state WHERE qty>0").fetchall()
+    for r in rows:
+        mark = float((price_map or {}).get(r["symbol"], r["entry"]) or r["entry"])
+        direction = 1 if str(r["direction"] or "LONG").upper()=="LONG" else -1
+        qty = float(r["qty"] or 0)
+        gross = direction * qty * (mark-float(r["entry"]))
+        estimated_exit_fee = qty * mark * BYBIT_TAKER_FEE_RATE
+        total += float(r["margin"] or 0) + gross - estimated_exit_fee
+    return total
+
+def close_position(con, symbol, current_price, reason):
+    # Idempotent close: never create a second history row or credit cash twice.
+    row=con.execute(
+        "SELECT qty,entry,stop,target,margin,leverage,entry_fee,direction,initial_stop,tp_activated,entry_ts,"
+        "entry_build_version,entry_confidence,entry_gate_reason,entry_rationale,entry_analysis_json,"
+        "mfe_r,mae_r,mfe_pct,mae_pct,entry_quality_score,entry_quality_json,entry_regime,entry_rsi,portfolio_risk_pct_at_entry "
+        "FROM state WHERE symbol=?",
+        (symbol,)
+    ).fetchone()
+    if row is None or float(row["qty"] or 0) <= 0 or row["entry"] is None:
+        logging.warning("%s CLOSE IGNORED: no active position (reason=%s)", symbol, reason)
+        return 0.0
+    risk_row = con.execute("SELECT liquidation_price FROM position_risk WHERE symbol=?", (symbol,)).fetchone()
+    liquidation_price = float(risk_row["liquidation_price"]) if risk_row and risk_row["liquidation_price"] not in (None, "") else None
+    qty=float(row["qty"]); entry=float(row["entry"]); margin=float(row["margin"] or 0)
+    lev=float(row["leverage"] or 1); entry_fee=float(row["entry_fee"] or 0)
+    direction=str(row["direction"] or "LONG").upper()
+    sign=1 if direction=="LONG" else -1
+    fill=current_price*(1-SLIPPAGE if direction=="LONG" else 1+SLIPPAGE)
+    exit_fee=qty*fill*BYBIT_TAKER_FEE_RATE
+    gross=sign*qty*(fill-entry)
+    pnl=gross-entry_fee-exit_fee
+    wallet=float(con.execute("SELECT cash FROM portfolio WHERE id=1").fetchone()["cash"])
+    wallet+=margin+gross-exit_fee
+    con.execute("UPDATE portfolio SET cash=? WHERE id=1",(wallet,))
+    con.execute("""INSERT INTO trades
+        (symbol,entry_ts,exit_ts,entry,exit,qty,pnl,reason,direction,entry_stop,initial_stop,
+         target,margin,leverage,entry_fee,exit_fee,tp_activated,liquidation_price,
+         entry_build_version,entry_confidence,entry_gate_reason,entry_rationale,entry_analysis_json,
+         mfe_r,mae_r,mfe_pct,mae_pct,entry_quality_score,entry_quality_json,entry_regime,entry_rsi,portfolio_risk_pct_at_entry)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (symbol,row["entry_ts"] or "",datetime.now(timezone.utc).isoformat(),entry,fill,qty,pnl,reason,direction,
+         row["stop"],row["initial_stop"],row["target"],margin,lev,entry_fee,exit_fee,int(row["tp_activated"] or 0),liquidation_price,
+         row["entry_build_version"],row["entry_confidence"],row["entry_gate_reason"],row["entry_rationale"],row["entry_analysis_json"],
+         row["mfe_r"],row["mae_r"],row["mfe_pct"],row["mae_pct"],row["entry_quality_score"],row["entry_quality_json"],
+         row["entry_regime"],row["entry_rsi"],row["portfolio_risk_pct_at_entry"]))
+    # Any exit reason (HARD_STOP, trailing, TP, AI exit, manual/reversal) starts 30m cooldown.
+    closed_at = datetime.now(timezone.utc)
+    cooldown_until = closed_at + timedelta(minutes=30)
+    con.execute("""INSERT INTO entry_cooldowns(symbol,closed_at,cooldown_until,close_reason,pnl)
+                   VALUES(?,?,?,?,?)
+                   ON CONFLICT(symbol) DO UPDATE SET
+                   closed_at=excluded.closed_at,cooldown_until=excluded.cooldown_until,
+                   close_reason=excluded.close_reason,pnl=excluded.pnl""",
+                (symbol, closed_at.isoformat(), cooldown_until.isoformat(), str(reason), float(pnl)))
+    con.execute("UPDATE state SET qty=0,entry=NULL,stop=NULL,target=NULL,margin=0,leverage=1,entry_fee=0,direction='LONG',initial_stop=NULL,tp_activated=0,entry_ts=NULL,entry_build_version=NULL,entry_confidence=NULL,entry_gate_reason=NULL,entry_rationale=NULL,entry_analysis_json=NULL,mfe_r=0,mae_r=0,mfe_pct=0,mae_pct=0,entry_quality_score=NULL,entry_quality_json=NULL,entry_regime=NULL,entry_rsi=NULL,portfolio_risk_pct_at_entry=NULL WHERE symbol=? AND qty>0",(symbol,))
+    con.execute("DELETE FROM position_risk WHERE symbol=?", (symbol,))
+    con.commit()
+    logging.info("%s CLOSE %s | net PnL=%+.4f USDT | wallet=%.2f",symbol,direction,pnl,wallet)
+    return pnl
+
+
+
+def calculate_post_tp_trailing_stop(direction, current_stop, reference_price, atr, multiplier=POST_TP_TRAIL_ATR):
+    """Tighten a post-TP stop by ATR; never loosen the existing fee-adjusted breakeven stop."""
+    direction = str(direction or "LONG").upper()
+    current_stop = float(current_stop or 0.0)
+    reference_price = float(reference_price or 0.0)
+    atr = float(atr or 0.0)
+    multiplier = float(multiplier or POST_TP_TRAIL_ATR)
+    if direction not in ("LONG", "SHORT") or reference_price <= 0 or atr <= 0 or multiplier <= 0:
+        return current_stop
+    candidate = reference_price - multiplier * atr if direction == "LONG" else reference_price + multiplier * atr
+    if current_stop <= 0:
+        return candidate
+    return max(current_stop, candidate) if direction == "LONG" else min(current_stop, candidate)
+
+def calculate_fixed_notional_sizing(position_notional, leverage, entry_price, fee_rate):
+    """Keep market exposure fixed; leverage changes only initial margin and ROI base."""
+    values = (float(position_notional), float(leverage), float(entry_price), float(fee_rate))
+    notional, lev, entry, fee_pct = values
+    if not all(np.isfinite(v) for v in values) or notional <= 0 or lev <= 0 or entry <= 0 or fee_pct < 0:
+        raise ValueError("Invalid fixed-notional sizing inputs")
+    margin = notional / lev
+    qty = notional / entry
+    entry_fee = notional * fee_pct
+    return {"notional": notional, "margin": margin, "qty": qty, "entry_fee": entry_fee}
+
+
+def calculate_equity_percentage_margin(equity, percentage):
+    """Calculate the reserved MARGIN from the latest virtual account equity."""
+    eq, pct = float(equity), float(percentage)
+    if not np.isfinite(eq) or not np.isfinite(pct) or eq <= 0 or not (0.5 <= pct <= 100.0):
+        raise ValueError("Invalid current equity / MARGIN percentage")
+    return eq * pct / 100.0
+
+
+def calculate_notional_from_margin(margin, leverage):
+    """Position exposure equals reserved MARGIN multiplied by leverage."""
+    m, lev = float(margin), float(leverage)
+    if not np.isfinite(m) or not np.isfinite(lev) or m <= 0 or not (1.0 <= lev <= 10.0):
+        raise ValueError("Invalid MARGIN / leverage inputs")
+    return m * lev
+
+
+def round_quantity_down_to_step(quantity, step):
+    """Round quantity down to the Bybit linear contract qtyStep without float drift."""
+    q, st = Decimal(str(quantity)), Decimal(str(step or 0))
+    if st <= 0:
+        return float(q)
+    units = (q / st).to_integral_value(rounding=ROUND_DOWN)
+    return float(units * st)
+
+
+def _json_safe(value):
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if hasattr(value, "item"):
+        try:
+            return _json_safe(value.item())
+        except Exception:
+            pass
+    return str(value)
+
+
+def open_position(con, symbol, direction, price, last, decision, entry_gate_reason="", entry_context=None):
+    wallet=float(con.execute("SELECT cash FROM portfolio WHERE id=1").fetchone()["cash"])
+    open_count=int(con.execute("SELECT COUNT(*) FROM state WHERE qty>0").fetchone()[0])
+    if open_count >= MAX_OPEN_POSITIONS:
+        logging.info("%s ENTRY BLOCKED: max open positions reached (%s/%s)",
+                     symbol, open_count, MAX_OPEN_POSITIONS)
+        return False
+    sign=1 if direction=="LONG" else -1
+    fill=price*(1+SLIPPAGE if sign==1 else 1-SLIPPAGE)
+    atr=float(last.atr)
+    stop=fill-sign*decision["stop_atr"]*atr
+    risk=abs(fill-stop)
+
+    # New PAPER position MARGIN is a share of current marked-to-market equity.
+    # The Bybit position notional is that MARGIN multiplied by selected leverage.
+    current_equity = portfolio_equity(con, _ticker_cache)
+    target_margin = calculate_equity_percentage_margin(current_equity, POSITION_MARGIN_PCT)
+    target_notional = calculate_notional_from_margin(target_margin, LEVERAGE)
+    size_rules = _instrument_size_rules.get(symbol, {})
+    qty_step = float(size_rules.get("qty_step") or 0.0)
+    min_qty = float(size_rules.get("min_qty") or 0.0)
+    min_notional = float(size_rules.get("min_notional") or 5.0)
+    max_market_qty = float(size_rules.get("max_market_qty") or 0.0)
+    raw_qty = target_notional / fill
+    qty = round_quantity_down_to_step(raw_qty, qty_step)
+    notional = qty * fill
+    if qty <= 0 or qty + 1e-12 < min_qty or notional + 1e-8 < min_notional:
+        logging.info("%s ENTRY BLOCKED: MARGIN %.2f%% of current equity %.2f = %.4f USDT; leverage %.1fx → target notional %.4f USDT; Bybit min order is %.4f USDT / %.8f qty",
+                     symbol, POSITION_MARGIN_PCT, current_equity, target_margin, LEVERAGE, target_notional, min_notional, min_qty)
+        return False
+    if max_market_qty > 0 and qty > max_market_qty + 1e-12:
+        logging.info("%s ENTRY BLOCKED: calculated qty %.8f exceeds Bybit max market qty %.8f",
+                     symbol, qty, max_market_qty)
+        return False
+    sizing = calculate_fixed_notional_sizing(notional, LEVERAGE, fill, BYBIT_TAKER_FEE_RATE)
+    notional, margin, qty, fee = sizing["notional"], sizing["margin"], sizing["qty"], sizing["entry_fee"]
+    if qty<=0 or risk<=0 or margin+fee>wallet:
+        logging.info("%s: insufficient free margin for fixed position value %.2f USDT (margin %.2f + fee %.4f; free %.2f)",
+                     symbol, notional, margin, fee, wallet)
+        return False
+    target=fill+sign*risk*decision["target_r"]
+    # Local specialist agents: deterministic diagnostics, zero OpenAI API calls.
+    entry_context = dict(entry_context or {})
+    indicators_for_quality = dict(entry_context.get("indicators") or {})
+    timeframes_for_quality = dict(entry_context.get("timeframes") or {})
+    lens_for_quality = list(entry_context.get("lens_reviews") or [])
+    local_review = trade_intelligence.run_local_specialist_agents(
+        direction, indicators_for_quality, timeframes_for_quality, lens_for_quality
+    )
+    quality = local_review.get("quality") or trade_intelligence.score_entry_quality(
+        direction, indicators_for_quality, timeframes_for_quality, lens_for_quality
+    )
+    entry_regime = str(local_review.get("regime") or "UNKNOWN")
+    entry_rsi = indicators_for_quality.get("rsi")
+    if ENTRY_QUALITY_HARD_GATE and float(quality.get("score") or 0) < ENTRY_QUALITY_MIN_SCORE:
+        logging.info("%s ENTRY BLOCKED: Entry Quality %.1f/100 < configured %.1f; advisory score hard gate enabled",
+                     symbol, float(quality.get("score") or 0), ENTRY_QUALITY_MIN_SCORE)
+        return False
+    # Fail closed for new entries: require live Bybit Mark Price + public risk-limit tier.
+    try:
+        mark_for_risk = live_mark_price(symbol)
+        risk_info = calculate_isolated_liquidation(symbol, direction, fill, qty, LEVERAGE, margin, mark_for_risk)
+    except Exception as risk_error:
+        logging.warning("%s ENTRY BLOCKED: Bybit liquidation data unavailable: %s", symbol, risk_error)
+        return False
+    if risk_info["liquidating"]:
+        logging.warning("%s ENTRY BLOCKED: Mark Price is already at/past the calculated liquidation threshold", symbol)
+        return False
+    if risk_info["status"] == "TIER_ESTIMATE":
+        logging.warning("%s ENTRY BLOCKED: liquidation tier could not be resolved exactly", symbol)
+        return False
+    if risk_info["max_leverage"] and LEVERAGE > risk_info["max_leverage"] + 1e-8:
+        logging.warning("%s ENTRY BLOCKED: %.1fx exceeds Bybit tier max %.1fx", symbol, LEVERAGE, risk_info["max_leverage"])
+        return False
+    if not liquidation_stop_is_safe(direction, stop, risk_info["liquidation_price"], fill):
+        logging.warning("%s ENTRY BLOCKED: SL %.10f is too close to / beyond liquidation %.10f (required buffer %.2f%%)",
+                        symbol, stop, risk_info["liquidation_price"], LIQUIDATION_STOP_BUFFER_PCT)
+        return False
+    risk_allowed, risk_reason, risk_detail = trade_intelligence.portfolio_risk_gate(
+        con, symbol, direction, qty, fill, stop, current_equity, MAX_PORTFOLIO_STOP_RISK_PCT
+    )
+    if not risk_allowed:
+        logging.warning("%s ENTRY BLOCKED: %s", symbol, risk_reason)
+        return False
+    # Complete the local specialist review only after the actual portfolio-risk
+    # calculation has run. The decision record then reflects the real execution check.
+    local_review.setdefault("agents", {})["Portfolio Risk"] = {
+        "status": "PASS", "detail": risk_reason, "risk": risk_detail
+    }
+    local_review["coordinator"] = {
+        "status": "APPROVED_FOR_PAPER_ENTRY",
+        "note": "Local specialist reviews and deterministic entry/risk gates passed. No LLM/API call used."
+    }
+    con.execute("UPDATE portfolio SET cash=? WHERE id=1",(wallet-margin-fee,))
+    entry_ts = datetime.now(timezone.utc).isoformat()
+    entry_confidence = float(decision.get("confidence", 0.0) or 0.0)
+    entry_rationale = str(decision.get("rationale") or "")
+    entry_payload = {
+        "build_version": APP_VERSION,
+        "symbol": symbol,
+        "direction": direction,
+        "confidence": entry_confidence,
+        "rationale": entry_rationale,
+        "entry_gate_reason": str(entry_gate_reason or ""),
+        "timeframes": (entry_context or {}).get("timeframes", {}),
+        "lens_reviews": (entry_context or {}).get("lens_reviews", []),
+        "indicators": indicators_for_quality,
+        "quality": quality,
+        "regime": entry_regime,
+        "local_agents": local_review.get("agents", {}),
+        "coordinator": local_review.get("coordinator", {}),
+        "portfolio_risk": risk_detail,
+        "initial_stop": float(stop),
+        "initial_target": float(target),
+        "target_r": float(decision.get("target_r") or 2.0),
+        "stop_atr": float(decision.get("stop_atr") or 1.8),
+        "analysis_mode": "LOCAL_RULES_NO_OPENAI_CALLS",
+    }
+    entry_analysis_json = json.dumps(_json_safe(entry_payload), ensure_ascii=False, separators=(",", ":"))
+    quality_json = json.dumps(_json_safe(quality), ensure_ascii=False, separators=(",", ":"))
+    con.execute("UPDATE state SET qty=?,entry=?,stop=?,target=?,margin=?,leverage=?,entry_fee=?,direction=?,initial_stop=?,tp_activated=0,entry_ts=?,entry_build_version=?,entry_confidence=?,entry_gate_reason=?,entry_rationale=?,entry_analysis_json=?,mfe_r=0,mae_r=0,mfe_pct=0,mae_pct=0,entry_quality_score=?,entry_quality_json=?,entry_regime=?,entry_rsi=?,portfolio_risk_pct_at_entry=? WHERE symbol=?",
+        (qty,fill,stop,target,margin,LEVERAGE,fee,direction,stop,entry_ts,APP_VERSION,entry_confidence,
+         str(entry_gate_reason or ""),entry_rationale,entry_analysis_json,float(quality.get("score") or 0),quality_json,
+         entry_regime, float(entry_rsi) if entry_rsi is not None else None,
+         float(risk_detail.get("risk_pct_equity") or 0), symbol))
+    con.commit()
+    update_position_risk(con, symbol, risk_info)
+    for agent_name, review in (local_review.get("agents") or {}).items():
+        con.execute("INSERT INTO agent_reviews(ts,symbol,direction,agent_name,status,score,detail_json) VALUES(?,?,?,?,?,?,?)",
+            (entry_ts, symbol, direction, agent_name, str(review.get("status") or "UNKNOWN"),
+             float(quality.get("score") or 0) if agent_name == "Entry Quality" else None,
+             json.dumps(_json_safe(review), ensure_ascii=False, separators=(",", ":"))))
+    con.commit()
+    logging.info("%s OPEN %s | entry=%.8f qty=%.6f MARGIN=%.2f (%.2f%% current equity %.2f) notional=%.2f leverage=%.1fx SL=%.8f TP=%.8f LIQ≈%.8f MARK=%.8f MMR=%.3f%% tier=%s",
+        symbol,direction,fill,qty,margin,POSITION_MARGIN_PCT,current_equity,notional,LEVERAGE,stop,target,
+        risk_info["liquidation_price"],risk_info["mark_price"],risk_info["mmr"]*100,risk_info["risk_tier_id"])
+    return True
+
+def should_call_ai(last, has_position):
+    """Low-cost candidate filter. AI decides; this gate must not demand a perfect setup."""
+    if has_position:
+        return True, "open position requires AI management"
+    price=float(last.close); atr=max(float(last.atr),1e-12)
+    rsi=float(last.rsi); adx=float(last.adx); macd=float(last.macd_hist)
+    ema20=float(last.ema20); ema50=float(last.ema50)
+    volume_ratio=float(last.volume)/max(float(last.vol_sma20),1e-12)
+    support_gap=(price-float(last.support_20))/atr
+    resistance_gap=(float(last.resistance_20)-price)/atr
+
+    # 2-of-3 allows early trend transitions where one indicator still lags.
+    long_points = sum((price > ema20, ema20 > ema50, macd > 0))
+    short_points = sum((price < ema20, ema20 < ema50, macd < 0))
+    # Avoid only truly exhausted moves and the immediate vicinity of an opposing level.
+    long_level_ok = resistance_gap < 0 or resistance_gap >= 0.25
+    short_level_ok = support_gap < 0 or support_gap >= 0.25
+    long_candidate = (long_points >= 2 and 25 < rsi < 75 and adx >= 10
+                      and volume_ratio >= 0.20 and long_level_ok)
+    short_candidate = (short_points >= 2 and 25 < rsi < 75 and adx >= 10
+                       and volume_ratio >= 0.20 and short_level_ok)
+    if long_candidate or short_candidate:
+        side = "LONG" if long_candidate and not short_candidate else "SHORT" if short_candidate and not long_candidate else "BOTH-SIDES"
+        return True, f"candidate {side}: 2-of-3 EMA/MACD alignment, ADX {adx:.1f}, volume {volume_ratio:.2f}x"
+    reasons=[]
+    if adx < 10: reasons.append(f"ADX {adx:.1f}<10")
+    if volume_ratio < 0.20: reasons.append(f"volume {volume_ratio:.2f}x<0.20x")
+    if not long_level_ok and not short_level_ok:
+        reasons.append("price too close to nearby opposing levels (<0.25 ATR)")
+    if long_points < 2 and short_points < 2:
+        reasons.append("fewer than 2 of 3 directional EMA/MACD signals")
+    if rsi <= 25 or rsi >= 75:
+        reasons.append(f"RSI extreme {rsi:.1f}")
+    return False, "; ".join(reasons) or "no directional candidate"
+
+
+
+def symbols_for_scan_cycle(con):
+    """Analyze every eligible market in rotating batches; open positions are included every batch."""
+    global _scan_cursor, _scan_cycle_count, _scan_cycle_complete, _scan_pass_number, _scan_pass_started_at
+    if not SYMBOLS:
+        refresh_bybit_universe(force=True)
+
+    opened = [r["symbol"] for r in con.execute(
+        "SELECT symbol FROM state WHERE qty>0 ORDER BY symbol").fetchall()]
+    mode, candidates = configured_scan_universe()
+    candidate_set = set(candidates)
+    candidates = sorted(candidate_set, key=lambda x: _ticker_turnover.get(x, 0.0), reverse=True)
+    if not candidates:
+        candidates = list(SYMBOLS)
+        mode = "ALL"
+
+    if _scan_cursor >= len(candidates):
+        _scan_cursor = 0
+    if _scan_cursor == 0:
+        _scan_pass_number += 1
+        _scan_pass_started_at = datetime.now(timezone.utc).isoformat()
+
+    start = _scan_cursor
+    end = min(start + SCAN_BATCH_SIZE, len(candidates))
+    batch = candidates[start:end]
+    _scan_cursor = 0 if end >= len(candidates) else end
+    _scan_cycle_complete = end >= len(candidates)
+    _scan_cycle_count += 1
+
+    cycle_symbols = list(dict.fromkeys(opened + batch))
+    for symbol in cycle_symbols:
+        con.execute(
+            "INSERT OR IGNORE INTO state(symbol,cash,qty,entry,stop,target,last_candle,margin,leverage,entry_fee) "
+            "VALUES (?,0,0,NULL,NULL,NULL,NULL,0,1,0)", (symbol,))
+    con.commit()
+    write_scan_progress(mode, len(candidates), start, len(batch), False, len(opened), 0)
+    logging.info(
+        "MARKET UNIVERSE SCAN | scope=%s | batch=%s-%s/%s | batch_size=%s | workers=%s | open_positions=%s/%s | entry_limit_is_execution_only",
+        mode, start + 1, end, len(candidates), len(batch), min(ANALYSIS_WORKERS, len(cycle_symbols)),
+        len(opened), MAX_OPEN_POSITIONS)
+    return cycle_symbols
+
+
+def max_open_trades_block_reason(con, max_positions=None):
+    """Return an explicit execution-only blocker; analysis is never gated by this count."""
+    limit = int(MAX_OPEN_POSITIONS if max_positions is None else max_positions)
+    opened = int(con.execute("SELECT COUNT(*) FROM state WHERE qty>0").fetchone()[0])
+    if opened >= limit:
+        return f"Blocked: Max opened trades ({opened}/{limit})"
+    return None
+
+
+def entry_execution_block_reasons(con, symbol, now_utc=None, paused=None, max_positions=None):
+    """Collect execution-only blockers after signal analysis and entry filters pass."""
+    now_utc = str(now_utc or datetime.now(timezone.utc).isoformat())
+    reasons = []
+    capacity = max_open_trades_block_reason(con, max_positions=max_positions)
+    if capacity:
+        reasons.append(capacity)
+    cooldown = con.execute(
+        "SELECT cooldown_until,close_reason FROM entry_cooldowns WHERE symbol=?", (str(symbol).upper(),)
+    ).fetchone()
+    if cooldown and str(cooldown["cooldown_until"] or "") > now_utc:
+        reasons.append(
+            f"Blocked: 30m post-exit cooldown until {cooldown['cooldown_until']} (last exit: {cooldown['close_reason']})"
+        )
+    if trading_paused() if paused is None else bool(paused):
+        reasons.append("Blocked: trading paused; existing position management remains active")
+    return reasons
+
+
+def trading_paused():
+    """When paused, keep managing open positions but block new entries/reversals."""
+    return Path(os.environ.get("TRADING_PAUSE_FILE", str(Path(__file__).resolve().parent / ".trading_paused"))).exists()
+
+POSITION_STATE_COLUMNS = (
+    "qty,entry,stop,target,last_candle,margin,leverage,entry_fee,"
+    "direction,initial_stop,tp_activated,entry_ts,entry_build_version,"
+    "entry_confidence,entry_gate_reason,entry_rationale,entry_analysis_json,"
+    "mfe_r,mae_r,mfe_pct,mae_pct,entry_quality_score,entry_quality_json,entry_regime,entry_rsi,portfolio_risk_pct_at_entry"
+)
+
+def load_position_state(con, symbol):
+    """Load a complete, stable position row for every management path."""
+    return con.execute(
+        f"SELECT {POSITION_STATE_COLUMNS} FROM state WHERE symbol=?",
+        (symbol,),
+    ).fetchone()
+
+
+def main():
+    global db_connection
+    con = db()
+    db_connection = con
+    refresh_bybit_universe(force=True)
+    refresh_ticker_cache(force=True)
+    startup_equity = portfolio_equity(con, _ticker_cache)
+    logging.info(
+        "V5.10.3 (local specialist agents + MAE/MFE + portfolio risk) %s MODE + DYNAMIC-EQUITY PAPER started | eligible crypto USDT perpetuals=%s | scan scope=ALL by default | batch size=%s | scan workers=%s | initial capital=%.2f USDT | current equity=%.2f USDT | MARGIN=%.2f%% of current equity (initial MARGIN %.2f USDT) | position notional=%.2f USDT at %.1fx | max open positions=%s | portfolio stop-risk cap=%.2f%% equity | daily AI cap=$%.2f lifetime cap=$%.2f | PAPER ONLY",
+        TRADING_MODE, len(SYMBOLS), SCAN_BATCH_SIZE, ANALYSIS_WORKERS, START_BALANCE, startup_equity,
+        POSITION_MARGIN_PCT, startup_equity * POSITION_MARGIN_PCT / 100.0,
+        startup_equity * POSITION_MARGIN_PCT / 100.0 * LEVERAGE, LEVERAGE,
+        MAX_OPEN_POSITIONS, MAX_PORTFOLIO_STOP_RISK_PCT, MAX_DAILY_API_SPEND_USD, MAX_API_SPEND_USD
+    )
+    while True:
+        try:
+            refresh_bybit_universe()
+            refresh_ticker_cache()
+            cycle_symbols = symbols_for_scan_cycle(con)
+            pending_close_symbols = [r["symbol"] for r in con.execute(
+                "SELECT DISTINCT symbol FROM manual_close_requests WHERE status='PENDING'"
+            ).fetchall()]
+            cycle_symbols = list(dict.fromkeys(cycle_symbols + pending_close_symbols))
+        except Exception as market_error:
+            logging.exception("Bybit universe/ticker refresh failed: %s", market_error)
+            cycle_symbols = [r["symbol"] for r in con.execute(
+                "SELECT symbol FROM state WHERE qty>0").fetchall()]
+            pending_close_symbols = [r["symbol"] for r in con.execute(
+                "SELECT DISTINCT symbol FROM manual_close_requests WHERE status='PENDING'"
+            ).fetchall()]
+            cycle_symbols = list(dict.fromkeys(cycle_symbols + pending_close_symbols))
+        scan_packets = prepare_market_scan_parallel(cycle_symbols)
+        # LENS + multi-timeframe technical preparation is complete for this batch.
+        try:
+            _scan_total = len(configured_scan_universe()[1])
+            _scan_end = min(_scan_cursor if _scan_cursor else _scan_total, _scan_total)
+            _scan_ready = sum(1 for packet in scan_packets.values() if packet.get("ok"))
+            _scan_open = int(con.execute("SELECT COUNT(*) FROM state WHERE qty>0").fetchone()[0])
+            _scan_mode_now = configured_scan_universe()[0]
+            write_scan_progress(_scan_mode_now, _scan_total, _scan_end, len(cycle_symbols),
+                                _scan_cycle_complete, _scan_open, _scan_ready)
+        except Exception as scan_status_error:
+            logging.debug("Could not update full-universe scan progress: %s", scan_status_error)
+        for symbol in cycle_symbols:
+            try:
+                manual_closed = False
+                row = load_position_state(con, symbol)
+                if row is None:
+                    con.execute("UPDATE manual_close_requests SET status='FAILED',result='State row not found' WHERE symbol=? AND status='PENDING'", (symbol,))
+                    con.commit()
+                    continue
+                close_request = con.execute(
+                    "SELECT id FROM manual_close_requests WHERE symbol=? AND status='PENDING' ORDER BY id LIMIT 1",
+                    (symbol,)
+                ).fetchone()
+                if close_request is not None:
+                    if float(row["qty"] or 0) > 0:
+                        manual_mark = live_price(symbol)
+                        manual_pnl = close_position(con, symbol, manual_mark, "MANUAL_CLOSE")
+                        con.execute(
+                            "UPDATE manual_close_requests SET status='DONE',result=? WHERE id=?",
+                            (f"Closed at {manual_mark:.10f}; net P/L {manual_pnl:+.4f} USDT", close_request["id"])
+                        )
+                        con.commit()
+                        logging.info("%s MANUAL CLOSE completed | net P/L=%+.4f USDT", symbol, manual_pnl)
+                        manual_closed = True
+                    else:
+                        con.execute(
+                            "UPDATE manual_close_requests SET status='FAILED',result='Position was already closed' WHERE id=?",
+                            (close_request["id"],)
+                        )
+                        con.commit()
+                    row = load_position_state(con, symbol)
+                qty, entry, stop, target, last_seen = row["qty"],row["entry"],row["stop"],row["target"],row["last_candle"]
+                if qty > 0:
+                    current_price = live_price(symbol)  # Last Price remains the PAPER fill/SL/TP reference.
+                    direction = str(row["direction"] or "LONG").upper()
+                    sign = 1 if direction == "LONG" else -1
+                    direction_pnl = sign*float(qty)*(current_price-float(entry))
+                    margin = float(row["margin"] or 0)
+                    notional = float(qty)*current_price
+                    liquidation_hit = False
+                    try:
+                        mark_price = live_mark_price(symbol)
+                        risk_info = calculate_isolated_liquidation(
+                            symbol, direction, float(entry), float(qty), float(row["leverage"] or 1), margin, mark_price
+                        )
+                        liquidation_hit = bool(risk_info["liquidating"])
+                        if not liquidation_hit and stop is not None and not liquidation_stop_is_safe(
+                            direction, float(stop), risk_info["liquidation_price"], float(entry)
+                        ):
+                            risk_info["status"] = "STOP_LIQUIDATION_CONFLICT"
+                            risk_info["detail"] = (
+                                f"Current SL {float(stop):.10f} is not at least "
+                                f"{LIQUIDATION_STOP_BUFFER_PCT:.2f}% of entry ahead of liquidation."
+                            )
+                            logging.warning("%s SL / LIQUIDATION CONFLICT | SL=%.10f LIQ=%.10f | Mark=%.10f",
+                                symbol, float(stop), risk_info["liquidation_price"], mark_price)
+                        update_position_risk(con, symbol, risk_info)
+                        if liquidation_hit:
+                            logging.error("%s PAPER LIQUIDATION | %s | Mark Price %.10f reached liquidation %.10f | tier=%s MMR=%.3f%%",
+                                symbol, direction, mark_price, risk_info["liquidation_price"],
+                                risk_info["risk_tier_id"], risk_info["mmr"]*100)
+                            close_position(con, symbol, mark_price, "LIQUIDATION")
+                            qty=0
+                    except Exception as risk_error:
+                        update_position_risk(con, symbol, None, risk_error)
+                        logging.warning("%s liquidation check unavailable; no guessed MMR/Last-Price fallback used: %s",
+                                        symbol, risk_error)
+                    if liquidation_hit:
+                        pass
+                    elif stop is not None and ((direction == "LONG" and current_price <= float(stop)) or (direction == "SHORT" and current_price >= float(stop))):
+                        initial = float(row["initial_stop"] or stop)
+                        stop_is_protective = (float(stop) > initial + abs(initial)*1e-10) if direction == "LONG" else (float(stop) < initial - abs(initial)*1e-10)
+                        exit_reason = "TRAILING_STOP" if int(row["tp_activated"] or 0) == 1 or stop_is_protective else "HARD_STOP_LOSS"
+                        close_position(con, symbol, current_price, exit_reason)
+                        qty=0
+                    elif target is not None and ((direction == "LONG" and current_price >= float(target)) or (direction == "SHORT" and current_price <= float(target))):
+                        fee_rate=BYBIT_TAKER_FEE_RATE
+                        slip=SLIPPAGE
+                        entry_fee=float(row["entry_fee"] or 0)
+                        qty_f=float(qty); entry_f=float(entry); old_stop=float(stop or entry_f)
+                        if direction=="LONG":
+                            be_stop=(entry_f+entry_fee/qty_f)/((1-slip)*(1-fee_rate))
+                            be_stop=max(old_stop,be_stop)
+                        else:
+                            be_stop=(entry_f-entry_fee/qty_f)/((1+slip)*(1+fee_rate))
+                            be_stop=min(old_stop,be_stop)
+                        con.execute("UPDATE state SET stop=?,target=NULL,tp_activated=1 WHERE symbol=?",(be_stop,symbol))
+                        con.commit()
+                        eq=portfolio_equity(con,{symbol:current_price})
+                        con.execute("INSERT INTO decisions VALUES(?,?,?,?,?,?,?,?,?)",
+                            (datetime.now(timezone.utc).isoformat(),symbol,"UPDATE",1.0,
+                             "POSITION MANAGEMENT: TP reached; protective SL moved to fee-adjusted breakeven; position remains open",
+                             current_price,be_stop,None,eq))
+                        con.commit()
+                        logging.info("%s UPDATE TP_REACHED | %s | SL moved to fee-adjusted breakeven %.8f; position remains open",
+                            symbol,direction,be_stop)
+                        target=None
+
+                market_packet = scan_packets.get(symbol) or {}
+                if not market_packet.get("ok"):
+                    logging.warning("%s PARALLEL SCAN skipped: %s", symbol, market_packet.get("error", "no market packet"))
+                    continue
+                raw = market_packet["raw"]
+                d = market_packet["frame"]
+                if len(d) < 10:
+                    continue
+                last = d.iloc[-1]
+                candle_id = int(market_packet.get("candle_id") or raw.iloc[-1].open_time)
+                mtf = market_packet.get("mtf")
+                if market_packet.get("mtf_error"):
+                    logging.warning("%s higher-timeframe context unavailable in parallel scan: %s", symbol, market_packet["mtf_error"])
+                row = load_position_state(con, symbol)
+                qty, entry, stop, target, last_seen = row["qty"],row["entry"],row["stop"],row["target"],row["last_candle"]
+                if manual_closed:
+                    # Do not let the same candle immediately reopen a manually closed symbol.
+                    con.execute("UPDATE state SET last_candle=? WHERE symbol=?", (candle_id, symbol))
+                    con.commit()
+                    continue
+                if last_seen is not None and int(last_seen) == candle_id:
+                    continue
+
+                # Persist true closed 15m OHLC for trade excursion tracking and future replay.
+                try:
+                    trade_intelligence.persist_market_candles(con, symbol, raw, keep_per_symbol=400)
+                    candle_close_ms = int(raw.iloc[-1].close_time)
+                    candle_ts = datetime.fromtimestamp(candle_close_ms / 1000.0, tz=timezone.utc).isoformat()
+                    if qty > 0:
+                        trade_intelligence.update_live_excursions(
+                            con, symbol, candle_ts, float(last.high), float(last.low), float(last.close)
+                        )
+                    con.commit()
+                except Exception as capture_error:
+                    logging.warning("%s OHLC/MAE-MFE capture skipped safely: %s", symbol, capture_error)
+
+                # After the first TP milestone, trail the remaining full PAPER position
+                # with ATR. The fee-adjusted breakeven stop is the floor; stop never loosens.
+                if qty > 0 and int(row["tp_activated"] or 0) == 1 and stop is not None:
+                    trail_direction = str(row["direction"] or "LONG").upper()
+                    trail_atr = float(last.atr)
+                    trail_reference = float(current_price)
+                    old_trail_stop = float(stop)
+                    new_trail_stop = calculate_post_tp_trailing_stop(
+                        trail_direction, old_trail_stop, trail_reference, trail_atr, POST_TP_TRAIL_ATR
+                    )
+                    min_step = max(trail_atr * 0.05, abs(old_trail_stop) * 1e-8)
+                    tightened = (new_trail_stop > old_trail_stop + min_step) if trail_direction == "LONG" else (new_trail_stop < old_trail_stop - min_step)
+                    if tightened:
+                        con.execute("UPDATE state SET stop=? WHERE symbol=?", (new_trail_stop, symbol))
+                        trail_ts = datetime.now(timezone.utc).isoformat()
+                        trail_eq = portfolio_equity(con, {symbol: trail_reference})
+                        trail_reason = (
+                            f"POSITION MANAGEMENT: post-TP ATR trailing stop tightened to {new_trail_stop:.10f} "
+                            f"({POST_TP_TRAIL_ATR:.2f} ATR); fee-adjusted breakeven floor preserved; full position remains open"
+                        )
+                        con.execute("INSERT INTO decisions VALUES(?,?,?,?,?,?,?,?,?)",
+                            (trail_ts, symbol, "UPDATE", 1.0, trail_reason, trail_reference, new_trail_stop, None, trail_eq))
+                        con.commit()
+                        logging.info("%s POST-TP TRAIL | %s | stop %.10f -> %.10f | %.2f ATR",
+                                     symbol, trail_direction, old_trail_stop, new_trail_stop, POST_TP_TRAIL_ATR)
+                        stop = new_trail_stop
+
+                price = float(last.close)
+                ts = datetime.now(timezone.utc).isoformat()
+                has_position = qty > 0
+                call_ai, prefilter_reason = should_call_ai(last, has_position)
+                # Every symbol gets the same deterministic LOCAL pre-analysis. The
+                # resulting LENS review packet is also supplied to AI when an AI review runs.
+                local_decision = local_strategy_engine.evaluate(
+                    last, dict(row) if has_position else None, mtf
+                )
+                if TRADING_MODE == "LOCAL":
+                    decision = local_decision
+                    # AI is an exception-only reviewer for borderline/conflicting
+                    # LOCAL cases, never the default decision-maker.
+                    if local_decision.get("needs_ai_review") and mtf is not None and AI_ENABLED:
+                        try:
+                            lens_preview = market_packet.get("lens_reviews", [])
+                            ai_review = ask_ai(symbol, d, dict(row) if has_position else None, mtf, lens_preview)
+                            if has_position:
+                                # Position AI may supervise/update/exit, but cannot reverse.
+                                # A confirmed LOCAL EXIT is never vetoed by an AI HOLD.
+                                if ai_review.get("action") == "UPDATE":
+                                    if local_decision.get("update_action") == "EXIT":
+                                        if ai_review.get("update_action") == "EXIT":
+                                            decision = ai_review
+                                    else:
+                                        decision = ai_review
+                            elif ai_review.get("action") in {"BUY", "SELL"} and float(ai_review.get("confidence", 0)) >= 0.82:
+                                decision = ai_review
+                            logging.info("%s LOCAL exception review used AI | %s",
+                                         symbol, ai_review.get("rationale", "no rationale"))
+                        except Exception as ai_error:
+                            logging.warning("%s LOCAL exception AI unavailable; LOCAL decision retained: %s",
+                                            symbol, ai_error)
+                else:
+                    # On the full market universe, AI is reserved for candidate setups
+                    # (and open-position supervision). Deterministic LOCAL + LENS
+                    # analysis still runs for every scanned market in every mode.
+                    should_review = bool(mtf is not None and (
+                        has_position or (call_ai and (
+                            TRADING_MODE == "AI" or local_decision["action"] in {"BUY", "SELL"}
+                        ))
+                    ))
+                    if should_review and mtf is not None:
+                        try:
+                            lens_preview = market_packet.get("lens_reviews", [])
+                            decision = ask_ai(symbol, d, dict(row) if has_position else None, mtf, lens_preview)
+                            reason_text = str(decision.get("rationale", ""))
+                            # A blocked/disabled/failed AI call must never freeze LOCAL.
+                            if ("cap reached" in reason_text.lower() or "budget" in reason_text.lower()
+                                    or "disabled" in reason_text.lower() or decision.get("_ai_error")):
+                                logging.warning("%s AI unavailable/limited; falling back to LOCAL.", symbol)
+                                decision = local_decision
+                        except Exception as ai_error:
+                            logging.exception("%s AI request failed; LOCAL fallback active: %s", symbol, ai_error)
+                            decision = local_decision
+                    else:
+                        decision = local_decision
+                        if TRADING_MODE == "HYBRID":
+                            logging.info("%s HYBRID: no selected LOCAL candidate; AI skipped | %s", symbol, prefilter_reason)
+                        else:
+                            logging.info("%s AI mode: missing completed 1h context; LOCAL fallback | %s", symbol, prefilter_reason)
+                # Deterministic risk controls (profit protection / confirmed reversal)
+                # cannot be vetoed by an AI HOLD or an unavailable AI response.
+                if qty > 0 and local_decision.get("action") == "UPDATE" and local_decision.get("update_action") in {"EXIT", "ADJUST_SL"}:
+                    decision = local_decision
+                held_direction = str(row["direction"] or "LONG").upper() if qty > 0 else None
+                action = decision["action"]
+                allowed = False
+                gate_reason = "not an entry signal"
+                if action == "UPDATE" and qty > 0:
+                    ua = decision["update_action"]
+                    if ua == "EXIT":
+                        exit_reason = "LOCAL_INVALIDATION_EXIT" if TRADING_MODE == "LOCAL" else "AI_UPDATE_EXIT"
+                        close_position(con, symbol, price, exit_reason)
+                    elif ua == "ADJUST_SL" and decision.get("new_stop"):
+                        old=float(row["stop"] or 0)
+                        entry_price=float(row["entry"] or 0)
+                        original_stop=float(row["initial_stop"] or old)
+                        one_r=abs(entry_price-original_stop)
+                        favorable=(price-entry_price) if held_direction=="LONG" else (entry_price-price)
+                        protect_arm_r = max(0.25, min(2.0, float(os.getenv("PROFIT_PROTECT_ARM_R", "1.0"))))
+                        if one_r > 0 and favorable >= one_r * protect_arm_r:
+                            ai_stop=float(decision["new_stop"])
+                            qty_for_fee=max(float(row["qty"] or 0), 1e-12)
+                            entry_fee_for_be=float(row["entry_fee"] or 0)
+                            if held_direction=="LONG":
+                                fee_be=(entry_price+entry_fee_for_be/qty_for_fee)/((1-SLIPPAGE)*(1-BYBIT_TAKER_FEE_RATE))
+                                ns=max(fee_be,ai_stop)
+                                valid=ns>old and ns<price
+                            else:
+                                fee_be=(entry_price-entry_fee_for_be/qty_for_fee)/((1+SLIPPAGE)*(1+BYBIT_TAKER_FEE_RATE))
+                                ns=min(fee_be,ai_stop)
+                                valid=(old==0 or ns<old) and ns>price
+                            if valid:
+                                con.execute("UPDATE state SET stop=? WHERE symbol=?",(ns,symbol)); con.commit()
+                                protect_ts=datetime.now(timezone.utc).isoformat()
+                                protect_eq=portfolio_equity(con,{symbol:price})
+                                con.execute("INSERT INTO decisions VALUES(?,?,?,?,?,?,?,?,?)",
+                                    (protect_ts,symbol,"UPDATE",float(decision.get("confidence",0.86)),
+                                     str(decision.get("rationale","PROFIT_PROTECTION"))+f" | fee-adjusted stop={ns:.10f}",
+                                     price,ns,None,protect_eq))
+                                con.commit()
+                    elif ua == "ADJUST_TP" and decision.get("new_target"):
+                        nt=float(decision["new_target"]); old=float(row["target"] or 0)
+                        tp_phase=bool(row["tp_activated"])
+                        if held_direction=="LONG":
+                            valid=nt>price and (nt>old if tp_phase and old>0 else (old==0 or nt<old))
+                        else:
+                            valid=nt<price and (nt<old if tp_phase and old>0 else (old==0 or nt>old))
+                        if valid:
+                            con.execute("UPDATE state SET target=? WHERE symbol=?",(nt,symbol)); con.commit()
+                elif action in {"BUY","SELL"}:
+                    desired="LONG" if action=="BUY" else "SHORT"
+                    allowed,gate_reason=entry_gate(
+                        desired,last,decision["confidence"],mtf,
+                        market_packet.get("lens_reviews"),symbol=symbol,
+                        require_lens=(qty <= 0)
+                    )
+                    if not allowed:
+                        logging.info("%s ENTRY/REVERSAL BLOCKED %s | %s",symbol,desired,gate_reason)
+                    elif qty>0 and desired!=held_direction:
+                        # A reverse signal may close risk even when the new-entry cap is full.
+                        close_position(con,symbol,price,"REVERSAL_CLOSE_"+held_direction)
+                        logging.info("%s REVERSAL deferred: 30m post-exit cooldown; no immediate opposite entry",symbol)
+                    elif qty==0:
+                        blockers = entry_execution_block_reasons(con, symbol)
+                        capacity_block = next((x for x in blockers if x.startswith("Blocked: Max opened trades")), None)
+                        if blockers:
+                            allowed = False
+                            gate_reason = " | ".join(blockers)
+                            decision["rationale"] = (str(decision.get("rationale") or "Signalas išanalizuotas") +
+                                                      " | " + gate_reason)[:900]
+                            if capacity_block:
+                                logging.info("%s Analizė valiutos. %s | signalas=%s | analizė išsaugota, nauja pozicija neatidaryta",
+                                             symbol, capacity_block, desired)
+                            else:
+                                logging.info("%s Analizė valiutos. %s | signalas=%s | nauja pozicija neatidaryta",
+                                             symbol, gate_reason, desired)
+                        else:
+                            entry_context = {
+                                "timeframes": mtf or {},
+                                "lens_reviews": market_packet.get("lens_reviews", []),
+                                "indicators": {
+                                    "close": float(last.close), "ema20": float(last.ema20),
+                                    "ema50": float(last.ema50), "ema200": float(last.ema200),
+                                    "rsi": float(last.rsi), "adx": float(last.adx),
+                                    "macd_hist": float(last.macd_hist), "atr": float(last.atr),
+                                    "volume_ratio": float(last.volume) / max(float(last.vol_sma20), 1e-12),
+                                    "support_20": float(last.support_20),
+                                    "resistance_20": float(last.resistance_20),
+                                },
+                            }
+                            opened_ok = open_position(
+                                con,symbol,desired,price,last,decision,
+                                entry_gate_reason=gate_reason,entry_context=entry_context
+                            )
+                            if not opened_ok:
+                                allowed = False
+                                gate_reason = "Blocked: PAPER execution pre-check prevented opening; see terminal reason."
+                                decision["rationale"] = (str(decision.get("rationale") or "") + " | " + gate_reason)[:900]
+
+                # V5.8.101: isolated Forward PAPER Strategy Manager + signal quality lenses.
+                # This observer writes only to strategy_forward.sqlite3 and never
+                # changes live decisions, orders, SL/TP, or the main trading DB.
+                try:
+                    forward_source = local_decision if TRADING_MODE == "LOCAL" else decision
+                    forward_action = str((forward_source or {}).get("action") or "HOLD").upper()
+                    forward_conf = float((forward_source or {}).get("confidence") or 0.0)
+                    forward_gate_passed = False
+                    forward_gate_reason = "no BUY/SELL candidate"
+                    if forward_action in {"BUY", "SELL"}:
+                        forward_direction = "LONG" if forward_action == "BUY" else "SHORT"
+                        forward_gate_passed, forward_gate_reason = entry_gate(
+                            forward_direction, last, forward_conf, mtf,
+                            market_packet.get("lens_reviews"), symbol=symbol
+                        )
+                    forward_candle_ts = datetime.fromtimestamp(
+                        int(raw.iloc[-1].close_time) / 1000.0, tz=timezone.utc
+                    ).isoformat()
+                    strategy_forward.process_candle(
+                        symbol=symbol,
+                        candle_ts=forward_candle_ts,
+                        ohlc={
+                            "open": float(last.open), "high": float(last.high),
+                            "low": float(last.low), "close": float(last.close),
+                        },
+                        features={
+                            "ema20": float(last.ema20), "ema50": float(last.ema50),
+                            "rsi": float(last.rsi), "adx": float(last.adx),
+                            "macd_hist": float(last.macd_hist), "atr": float(last.atr),
+                            "volume_ratio": float(last.volume) / max(float(last.vol_sma20), 1e-12),
+                            "support_20": float(last.support_20),
+                            "resistance_20": float(last.resistance_20),
+                        },
+                        mtf=mtf or {},
+                        base_action=forward_action,
+                        base_gate_passed=forward_gate_passed,
+                        base_gate_reason=forward_gate_reason,
+                    )
+                except Exception as forward_error:
+                    # An experiment failure must never interrupt the real PAPER engine.
+                    logging.exception("%s Forward PAPER observer error (live strategy unaffected): %s",
+                                       symbol, forward_error)
+
+                con.execute("""INSERT INTO market_snapshots
+                    (ts,symbol,price,ema20,ema50,ema200,rsi,adx,macd_hist,atr,volume_ratio,
+                     support_20,resistance_20,action,confidence,gate_passed,gate_reason,position_direction,rationale)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (ts,symbol,price,float(last.ema20),float(last.ema50),float(last.ema200),
+                     float(last.rsi),float(last.adx),float(last.macd_hist),float(last.atr),
+                     float(last.volume)/max(float(last.vol_sma20),1e-12),
+                     float(last.support_20),float(last.resistance_20),action,float(decision["confidence"]),
+                     int(allowed),gate_reason,held_direction,decision["rationale"]))
+                prices={symbol:price}
+                other=con.execute("SELECT symbol FROM state WHERE qty>0 AND symbol<>?",(symbol,)).fetchall()
+                for r in other:
+                    try: prices[r["symbol"]]=live_price(r["symbol"])
+                    except Exception: pass
+                eq=portfolio_equity(con,prices)
+                con.execute("UPDATE state SET last_candle=? WHERE symbol=?",(candle_id,symbol))
+                saved_reason=decision["rationale"]
+                if action in {"BUY","SELL"} and not allowed:
+                    saved_reason=(saved_reason+" | ENTRY FILTER: "+gate_reason)[:700]
+                con.execute("INSERT INTO decisions VALUES(?,?,?,?,?,?,?,?,?)",
+                    (ts,symbol,decision["action"],decision["confidence"],saved_reason,price,stop,target,eq))
+                con.commit()
+                logging.info("%s Bybit 15m CLOSED | price=%.8f AI=%s conf=%.2f | equity=%.2f | %s",
+                             symbol,price,decision["action"],decision["confidence"],eq,decision["rationale"])
+            except Exception as e:
+                logging.exception("%s cycle failed: %s",symbol,e)
+            if SCAN_BATCH_PAUSE_SECONDS > 0:
+                time.sleep(SCAN_BATCH_PAUSE_SECONDS)
+        # Continue directly to the next batch during a full-universe pass. Only
+        # pause after all eligible markets have been analyzed once.
+        time.sleep(POLL_SECONDS if _scan_cycle_complete else 0.1)
+
+def run_self_tests():
+    from types import SimpleNamespace
+    global db_connection, MAX_DAILY_API_SPEND_USD
+    checks = []
+    assert abs(calculate_equity_percentage_margin(247.77, 5.0) - 12.3885) < 1e-9
+    assert abs(calculate_notional_from_margin(12.3885, 10.0) - 123.885) < 1e-9
+    assert abs(calculate_notional_from_margin(calculate_equity_percentage_margin(247.77, 5.0), 10.0) / 247.77 * 100 - 50.0) < 1e-9
+    assert abs(round_quantity_down_to_step(123.456789, 0.01) - 123.45) < 1e-9
+    checks.append("MARGIN is 5% of current equity; notional = MARGIN x leverage; Bybit qtyStep rounds down")
+    long_trail = calculate_post_tp_trailing_stop("LONG", 100.0, 110.0, 2.0, 1.5)
+    short_trail = calculate_post_tp_trailing_stop("SHORT", 100.0, 90.0, 2.0, 1.5)
+    assert long_trail == 107.0 and long_trail >= 100.0, long_trail
+    assert short_trail == 93.0 and short_trail <= 100.0, short_trail
+    assert calculate_post_tp_trailing_stop("LONG", 100.0, 101.0, 2.0, 1.5) == 100.0
+    checks.append("post-TP ATR trailing stop tightens and never loosens")
+    long_bar = SimpleNamespace(close=105.0, atr=1.0, rsi=60.0, adx=22.0, macd_hist=0.2,
+        ema20=104.0, ema50=106.0, volume=40.0, vol_sma20=100.0, support_20=100.0, resistance_20=106.0)
+    short_bar = SimpleNamespace(close=95.0, atr=1.0, rsi=40.0, adx=22.0, macd_hist=-0.2,
+        ema20=96.0, ema50=94.0, volume=40.0, vol_sma20=100.0, support_20=94.0, resistance_20=100.0)
+    assert should_call_ai(long_bar, False)[0], "broadened LONG prefilter rejected a valid 2-of-3 candidate"
+    checks.append("LONG 2-of-3 prefilter")
+    assert should_call_ai(short_bar, False)[0], "broadened SHORT prefilter rejected a valid 2-of-3 candidate"
+    checks.append("SHORT 2-of-3 prefilter")
+    mtf_long = {"1h":{"trend":"BULLISH"},"4h":{"trend":"BULLISH"}}
+    mtf_short = {"1h":{"trend":"BEARISH"},"4h":{"trend":"BEARISH"}}
+    def test_lenses(direction, passed_keys):
+        return [{"direction":direction,"lens_key":key,"passed":key in passed_keys,"reason":"test"}
+                for key in ENTRY_LENS_KEYS]
+    long_lenses = test_lenses("LONG", set(ENTRY_LENS_KEYS[:2]))
+    short_lenses = test_lenses("SHORT", set(ENTRY_LENS_KEYS[:2]))
+    assert entry_gate("LONG", long_bar, 0.72, mtf_long, long_lenses, "TESTUSDT")[0], "LONG final gate rejected a valid 2/5 corroborated candidate"
+    checks.append("LONG entry gate with 2/5 independent LENS confirmations")
+    assert entry_gate("SHORT", short_bar, 0.72, mtf_short, short_lenses, "TESTUSDT")[0], "SHORT final gate rejected a valid 2/5 corroborated candidate"
+    checks.append("SHORT entry gate with 2/5 independent LENS confirmations")
+    for regression_symbol in ("XRPUSDT", "SHKYNIUSDT"):
+        no_lens = test_lenses("SHORT", set())
+        blocked, reason = entry_gate("SHORT", short_bar, 0.95, mtf_short, no_lens, regression_symbol)
+        assert not blocked and "0/5 PASS" in reason, f"{regression_symbol} 0/5 regression was not blocked: {reason}"
+    checks.append("XRPUSDT + SHKYNIUSDT regression: 0/5 LENS is BLOCKED despite 95% AI confidence")
+    blocked, missing_reason = entry_gate("SHORT", short_bar, 0.95, mtf_short, [], "MISSING-LENS-TEST")
+    assert not blocked and "incomplete confirmation packet" in missing_reason
+    close_ok, close_reason = entry_gate("SHORT", short_bar, 0.95, mtf_short, [], "OPEN-POSITION-TEST", require_lens=False)
+    assert close_ok and "close-only reversal" in close_reason
+    checks.append("missing/failed LENS preview fails closed for new entries; close-only reversal risk exit remains available")
+    sideways_bar = SimpleNamespace(**{**vars(long_bar), "adx": 10.0})
+    assert not entry_gate("LONG", sideways_bar, 0.95, mtf_long)[0], "SIDEWAYS regime must block entries"
+    high_vol_bar = SimpleNamespace(**{**vars(long_bar), "atr": 4.0})
+    assert not entry_gate("LONG", high_vol_bar, 0.95, mtf_long)[0], "HIGH_VOLATILITY regime must block entries"
+    weak_bar = SimpleNamespace(**{**vars(long_bar), "adx": 18.0})
+    assert not entry_gate("LONG", weak_bar, 0.95, {"1h":{"trend":"BULLISH"},"4h":{"trend":"MIXED"}})[0]
+    mixed_bar = SimpleNamespace(**{**vars(long_bar), "adx": 25.0})
+    assert not entry_gate("LONG", mixed_bar, 0.95, {"1h":{"trend":"BULLISH"},"4h":{"trend":"MIXED"}})[0]
+    unavailable_4h_ok, unavailable_4h_reason = entry_gate(
+        "LONG", long_bar, 0.95, {"1h":{"trend":"BULLISH"},"4h":{"trend":"UNAVAILABLE"}}
+    )
+    assert not unavailable_4h_ok and "4h confirmation unavailable" in unavailable_4h_reason
+    checks.append("SIDEWAYS/HIGH_VOLATILITY/WEAK_TREND/MIXED_TREND/4h-unavailable entry blocks")
+
+    # Regression for the 2026-12-22 IndexError: a position-management query
+    # must always select the fee field used by fee-adjusted breakeven logic.
+    position_test_con = sqlite3.connect(":memory:")
+    position_test_con.row_factory = sqlite3.Row
+    position_test_con.execute("""CREATE TABLE state (
+        symbol TEXT PRIMARY KEY, qty REAL, entry REAL, stop REAL, target REAL,
+        last_candle INTEGER, margin REAL, leverage REAL, entry_fee REAL,
+        direction TEXT, initial_stop REAL, tp_activated INTEGER, entry_ts TEXT,
+        entry_build_version TEXT, entry_confidence REAL, entry_gate_reason TEXT,
+        entry_rationale TEXT, entry_analysis_json TEXT, mfe_r REAL DEFAULT 0, mae_r REAL DEFAULT 0,
+        mfe_pct REAL DEFAULT 0, mae_pct REAL DEFAULT 0, entry_quality_score REAL,
+        entry_quality_json TEXT, entry_regime TEXT, entry_rsi REAL, portfolio_risk_pct_at_entry REAL
+    )""")
+    position_test_con.execute(
+        "INSERT INTO state(symbol,qty,entry,stop,target,last_candle,margin,leverage,entry_fee,direction,initial_stop,tp_activated,entry_ts,entry_build_version,entry_confidence,entry_gate_reason,entry_rationale,entry_analysis_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("TESTUSDT", 2.0, 100.0, 102.0, 96.0, 123, 10.0, 10.0,
+         0.11, "SHORT", 102.0, 0, "2026-12-22T00:00:00+00:00",
+         "5.10.3", 0.91, "passed: test", "test rationale", "{}")
+    )
+    position_row = load_position_state(position_test_con, "TESTUSDT")
+    assert position_row is not None
+    assert "entry_fee" in position_row.keys() and abs(float(position_row["entry_fee"]) - 0.11) < 1e-12
+    assert "entry_ts" in position_row.keys() and position_row["entry_ts"]
+    assert position_row["entry_build_version"] == "5.10.3"
+    assert position_row["entry_confidence"] == 0.91
+    assert position_row["entry_gate_reason"] == "passed: test"
+    assert position_row["entry_analysis_json"] == "{}"
+    # Exercise the exact field read that previously failed in ADJUST_SL.
+    entry_fee_for_be = float(position_row["entry_fee"] or 0)
+    assert entry_fee_for_be == 0.11
+    position_test_con.close()
+
+    # Verify that entry provenance is copied to the closed-trade record.
+    close_test_con = sqlite3.connect(":memory:")
+    close_test_con.row_factory = sqlite3.Row
+    close_test_con.execute("""CREATE TABLE state (
+        symbol TEXT PRIMARY KEY, cash REAL DEFAULT 0, qty REAL, entry REAL, stop REAL,
+        target REAL, last_candle INTEGER, margin REAL, leverage REAL, entry_fee REAL,
+        direction TEXT, initial_stop REAL, tp_activated INTEGER, entry_ts TEXT,
+        entry_build_version TEXT, entry_confidence REAL, entry_gate_reason TEXT,
+        entry_rationale TEXT, entry_analysis_json TEXT, mfe_r REAL DEFAULT 0, mae_r REAL DEFAULT 0,
+        mfe_pct REAL DEFAULT 0, mae_pct REAL DEFAULT 0, entry_quality_score REAL,
+        entry_quality_json TEXT, entry_regime TEXT, entry_rsi REAL, portfolio_risk_pct_at_entry REAL
+    )""")
+    close_test_con.execute("""CREATE TABLE portfolio (
+        id INTEGER PRIMARY KEY, cash REAL, starting_capital REAL
+    )""")
+    close_test_con.execute("""CREATE TABLE position_risk (
+        symbol TEXT PRIMARY KEY, liquidation_price REAL
+    )""")
+    close_test_con.execute("""CREATE TABLE trades (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT, entry_ts TEXT, exit_ts TEXT,
+        entry REAL, exit REAL, qty REAL, pnl REAL, reason TEXT, direction TEXT,
+        entry_stop REAL, initial_stop REAL, target REAL, margin REAL, leverage REAL,
+        entry_fee REAL, exit_fee REAL, tp_activated INTEGER, liquidation_price REAL,
+        entry_build_version TEXT, entry_confidence REAL, entry_gate_reason TEXT,
+        entry_rationale TEXT, entry_analysis_json TEXT, mfe_r REAL DEFAULT 0, mae_r REAL DEFAULT 0,
+        mfe_pct REAL DEFAULT 0, mae_pct REAL DEFAULT 0, entry_quality_score REAL,
+        entry_quality_json TEXT, entry_regime TEXT, entry_rsi REAL, portfolio_risk_pct_at_entry REAL
+    )""")
+    close_test_con.execute("""CREATE TABLE entry_cooldowns (
+        symbol TEXT PRIMARY KEY, closed_at TEXT, cooldown_until TEXT, close_reason TEXT, pnl REAL
+    )""")
+    close_test_con.execute("INSERT INTO portfolio VALUES(1,190.0,200.0)")
+    close_test_con.execute(
+        "INSERT INTO state(symbol,cash,qty,entry,stop,target,last_candle,margin,leverage,entry_fee,direction,initial_stop,tp_activated,entry_ts,entry_build_version,entry_confidence,entry_gate_reason,entry_rationale,entry_analysis_json,mfe_r,mae_r,mfe_pct,mae_pct,entry_quality_score,entry_quality_json,entry_regime,entry_rsi,portfolio_risk_pct_at_entry) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("TESTUSDT",0.0,2.0,100.0,102.0,96.0,123,10.0,10.0,0.11,"SHORT",102.0,0,
+         "2026-12-22T00:00:00+00:00","5.10.3",0.91,"passed: test","test rationale",'{"lens":[]}',0,0,0,0,78.0,'{"score":78}','STRONG_TREND',42.0,1.2))
+    close_test_con.commit()
+    close_position(close_test_con, "TESTUSDT", 102.0, "HARD_STOP_LOSS")
+    closed_audit = close_test_con.execute(
+        "SELECT entry_build_version,entry_confidence,entry_gate_reason,entry_rationale,entry_analysis_json FROM trades WHERE symbol='TESTUSDT'"
+    ).fetchone()
+    assert closed_audit is not None and closed_audit["entry_build_version"] == "5.10.3"
+    assert abs(float(closed_audit["entry_confidence"]) - 0.91) < 1e-12
+    assert closed_audit["entry_gate_reason"] == "passed: test" and closed_audit["entry_analysis_json"] == '{"lens":[]}'
+    close_test_con.close()
+    checks.append("closed trades retain entry build, confidence, gate reason, rationale and full entry analysis")
+
+    checks.append("position-management state query always includes entry_fee and entry_ts (IndexError regression)")
+
+    # Local trade-intelligence regression tests; these never call OpenAI or Bybit.
+    short_rsi_good = trade_intelligence.score_entry_quality("SHORT", {"close": 96, "ema20": 97, "ema50": 98,
+        "macd_hist": -0.5, "rsi": 42, "adx": 28, "atr": 1.0, "volume_ratio": 1.3},
+        {"1h":{"trend":"BEARISH"},"4h":{"trend":"BEARISH"}}, long_lenses)
+    short_rsi_oversold = trade_intelligence.score_entry_quality("SHORT", {"close": 96, "ema20": 97, "ema50": 98,
+        "macd_hist": -0.5, "rsi": 24, "adx": 28, "atr": 1.0, "volume_ratio": 1.3},
+        {"1h":{"trend":"BEARISH"},"4h":{"trend":"BEARISH"}}, long_lenses)
+    assert short_rsi_good["score"] > short_rsi_oversold["score"]
+    assert short_rsi_good["short_rsi_preferred_35_50"] is True
+    assert short_rsi_good["mode"] == "ADVISORY_ONLY"
+    short_high_adx = trade_intelligence.score_entry_quality("SHORT", {"close":96,"ema20":97,"ema50":98,
+        "macd_hist":-0.5,"rsi":42,"adx":48,"atr":1.0,"volume_ratio":1.3},
+        {"1h":{"trend":"BEARISH"},"4h":{"trend":"BEARISH"}}, long_lenses)
+    assert short_high_adx["score"] < short_rsi_good["score"]
+    checks.append("SHORT RSI 35-50 adds advisory score; ADX >40 adds late-trend caution; neither is a hard gate")
+    long_exc = trade_intelligence.excursion_from_bar("LONG",100,98,104,97)
+    short_exc = trade_intelligence.excursion_from_bar("SHORT",100,102,103,96)
+    assert abs(long_exc["mfe_r"]-2.0)<1e-9 and abs(long_exc["mae_r"]-1.5)<1e-9
+    assert abs(short_exc["mfe_r"]-2.0)<1e-9 and abs(short_exc["mae_r"]-1.5)<1e-9
+    checks.append("MAE/MFE excursion calculation for LONG and SHORT")
+
+    # Verify local specialist agents are deterministic and explicitly no-API.
+    specialists = trade_intelligence.run_local_specialist_agents("SHORT", {"close":96,"ema20":97,"ema50":98,
+        "macd_hist":-0.5,"rsi":42,"adx":28,"atr":1.0,"volume_ratio":1.3},
+        {"1h":{"trend":"BEARISH"},"4h":{"trend":"BEARISH"}}, short_lenses)
+    assert specialists["mode"] == "LOCAL_RULES_NO_API" and "Entry Quality" in specialists["agents"]
+    checks.append("local specialist agents + coordinator run without paid API calls")
+
+    # Portfolio risk budget is a separate control from the per-symbol max-position count.
+    risk_test = sqlite3.connect(":memory:")
+    risk_test.row_factory = sqlite3.Row
+    risk_test.execute("CREATE TABLE state(symbol TEXT PRIMARY KEY,direction TEXT,qty REAL,entry REAL,stop REAL)")
+    risk_test.execute("CREATE TABLE market_candles(symbol TEXT,candle_ts TEXT,close REAL,PRIMARY KEY(symbol,candle_ts))")
+    risk_test.execute("INSERT INTO state VALUES('OPEN1USDT','SHORT',2,100,98)")
+    allowed_risk, reason_risk, detail_risk = trade_intelligence.portfolio_risk_gate(
+        risk_test, "NEWUSDT", "SHORT", 2, 100, 98, 100, 5.0
+    )
+    assert not allowed_risk and "Portfolio risk limit" in reason_risk and detail_risk["risk_pct_equity"] > 5.0
+    allowed_small, reason_small, _ = trade_intelligence.portfolio_risk_gate(
+        risk_test, "NEWUSDT", "SHORT", 0.25, 100, 98, 100, 5.0
+    )
+    assert allowed_small, reason_small
+    risk_test.execute("UPDATE state SET stop=NULL WHERE symbol='OPEN1USDT'")
+    missing_stop_allowed, missing_stop_reason, _ = trade_intelligence.portfolio_risk_gate(
+        risk_test, "NEWUSDT", "SHORT", 0.25, 100, 98, 100, 5.0
+    )
+    assert not missing_stop_allowed and "missing a valid stop" in missing_stop_reason
+    risk_test.close()
+    checks.append("portfolio stop-risk budget blocks excess aggregate risk, allows in-budget candidates and fails closed on missing existing stops")
+
+    # OHLC persistence uses candle close timestamps and creates the source bars for
+    # later MFE/MAE updates and conservative replay.
+    import pandas as pd
+    candle_test = sqlite3.connect(":memory:")
+    candle_test.row_factory = sqlite3.Row
+    candle_test.execute("CREATE TABLE market_candles(symbol TEXT,candle_ts TEXT,open REAL,high REAL,low REAL,close REAL,volume REAL,PRIMARY KEY(symbol,candle_ts))")
+    candle_test.execute("CREATE TABLE trade_ohlc_bars(symbol TEXT,candle_ts TEXT,open REAL,high REAL,low REAL,close REAL,PRIMARY KEY(symbol,candle_ts))")
+    candle_test.execute("CREATE TABLE state(symbol TEXT,qty REAL,entry REAL,initial_stop REAL,direction TEXT,mfe_r REAL,mae_r REAL,mfe_pct REAL,mae_pct REAL)")
+    candle_test.execute("INSERT INTO state VALUES('OHLCUSDT',1,100,98,'LONG',0,0,0,0)")
+    frame = pd.DataFrame([{"open_time":1766400000000,"close_time":1766400899999,"open":100.0,"high":104.0,"low":99.0,"close":103.0,"volume":50.0}])
+    stored = trade_intelligence.persist_market_candles(candle_test, "OHLCUSDT", frame)
+    ts_value = candle_test.execute("SELECT candle_ts FROM market_candles").fetchone()[0]
+    updated = trade_intelligence.update_live_excursions(candle_test, "OHLCUSDT", ts_value, 104.0, 99.0, 103.0)
+    candle_test.commit()
+    ex_row = candle_test.execute("SELECT mfe_r,mae_r FROM state WHERE symbol='OHLCUSDT'").fetchone()
+    ohlc_saved = candle_test.execute("SELECT COUNT(*) FROM trade_ohlc_bars").fetchone()[0]
+    assert stored == 1 and updated and ex_row[0] == 2.0 and ex_row[1] == 0.5 and ohlc_saved == 1
+    candle_test.close()
+    checks.append("closed 15m OHLC stored by close-time; MAE/MFE updated and replay bar copied")
+
+    # Test atomic budget reservations against an isolated in-memory DB; no API call is made.
+    original_con = db_connection
+    test_con = sqlite3.connect(":memory:")
+    test_con.row_factory = sqlite3.Row
+    test_con.execute("CREATE TABLE api_usage(id INTEGER PRIMARY KEY,ts TEXT,model TEXT,input_tokens INTEGER,output_tokens INTEGER,cost_usd REAL,cached_input_tokens INTEGER,reasoning_tokens INTEGER)")
+    test_con.execute("CREATE TABLE api_budget_reservations(id TEXT PRIMARY KEY,ts TEXT,day_utc TEXT,reserved_usd REAL)")
+    db_connection = test_con
+    try:
+        rid, err = reserve_api_budget(0.001)
+        assert rid and err is None, f"budget reservation failed unexpectedly: {err}"
+        rid2, err2 = reserve_api_budget(0.001)
+        assert rid2 and err2 is None, f"second budget reservation failed unexpectedly: {err2}"
+        release_api_budget(rid)
+        release_api_budget(rid2)
+        assert test_con.execute("SELECT COUNT(*) FROM api_budget_reservations").fetchone()[0] == 0
+        checks.append("atomic API budget reserve/release")
+
+        global SYMBOLS, REQUESTED_SYMBOLS, _ticker_turnover, TOP_LIQUID_SYMBOLS
+        global SCAN_BATCH_SIZE, _scan_cursor, _scan_cycle_complete, _scan_pass_number, _scan_pass_started_at
+        global _scan_progress_file, _market_selection_file
+        old_symbols, old_requested, old_turnover, old_top = SYMBOLS, REQUESTED_SYMBOLS, _ticker_turnover, TOP_LIQUID_SYMBOLS
+        old_batch, old_cursor, old_complete = SCAN_BATCH_SIZE, _scan_cursor, _scan_cycle_complete
+        old_pass, old_started = _scan_pass_number, _scan_pass_started_at
+        old_progress_file, old_selection_file = _scan_progress_file, _market_selection_file
+        SYMBOLS = [f"COIN{i:02d}USDT" for i in range(30)]
+        REQUESTED_SYMBOLS = []
+        _ticker_turnover = {sym: float(i) for i, sym in enumerate(SYMBOLS)}
+        SCAN_BATCH_SIZE = 20
+        _scan_cursor = 0
+        _scan_pass_number = 0
+        _scan_cycle_complete = True
+        _scan_progress_file = Path("/tmp/autotrading_v597_scan_status_test.json")
+        _market_selection_file = Path("/tmp/autotrading_v597_no_market_selection.json")
+        try: _market_selection_file.unlink()
+        except FileNotFoundError: pass
+        test_con.execute("CREATE TABLE state(symbol TEXT PRIMARY KEY,qty REAL DEFAULT 0,cash REAL DEFAULT 0,entry REAL,stop REAL,target REAL,last_candle INTEGER,margin REAL DEFAULT 0,leverage REAL DEFAULT 1,entry_fee REAL DEFAULT 0)")
+        test_con.execute("CREATE TABLE entry_cooldowns(symbol TEXT PRIMARY KEY,cooldown_until TEXT,close_reason TEXT)")
+        cycle1 = symbols_for_scan_cycle(test_con)
+        assert len(cycle1) == 20 and cycle1[0] == "COIN29USDT" and cycle1[-1] == "COIN10USDT", cycle1
+        assert not _scan_cycle_complete and _scan_cursor == 20
+        cycle2 = symbols_for_scan_cycle(test_con)
+        assert len(cycle2) == 10 and _scan_cycle_complete and _scan_cursor == 0, cycle2
+        assert test_con.execute("SELECT COUNT(*) FROM state").fetchone()[0] == 30
+        REQUESTED_SYMBOLS = ["COIN01USDT", "COIN02USDT", "COIN03USDT"]
+        _market_selection_file.write_text(json.dumps({"scan_mode":"ALL"}), encoding="utf-8")
+        assert configured_scan_universe()[0] == "ALL" and len(configured_scan_universe()[1]) == 30
+        _market_selection_file.write_text(json.dumps({"scan_mode":"TOP_LIQUID"}), encoding="utf-8")
+        legacy_mode, legacy_symbols = configured_scan_universe()
+        assert legacy_mode == "ALL" and len(legacy_symbols) == 30, (legacy_mode, len(legacy_symbols))
+        _market_selection_file.unlink()
+        _scan_cursor = 0
+        selected_cycle = symbols_for_scan_cycle(test_con)
+        assert set(selected_cycle) == set(REQUESTED_SYMBOLS), selected_cycle
+        test_con.execute("UPDATE state SET qty=1 WHERE symbol='COIN29USDT'")
+        reason = max_open_trades_block_reason(test_con, 1)
+        assert reason == "Blocked: Max opened trades (1/1)", reason
+        blockers = entry_execution_block_reasons(
+            test_con, "COIN01USDT", now_utc="2026-01-01T00:00:00+00:00", paused=False, max_positions=1
+        )
+        assert blockers == ["Blocked: Max opened trades (1/1)"], blockers
+        test_con.execute(
+            "INSERT OR REPLACE INTO entry_cooldowns(symbol,cooldown_until,close_reason) VALUES(?,?,?)",
+            ("COIN01USDT", "2026-01-01T00:30:00+00:00", "TEST_EXIT")
+        )
+        combined = entry_execution_block_reasons(
+            test_con, "COIN01USDT", now_utc="2026-01-01T00:00:00+00:00", paused=True, max_positions=1
+        )
+        assert len(combined) == 3 and combined[0] == "Blocked: Max opened trades (1/1)", combined
+        test_con.commit()
+        SYMBOLS, REQUESTED_SYMBOLS, _ticker_turnover, TOP_LIQUID_SYMBOLS = old_symbols, old_requested, old_turnover, old_top
+        SCAN_BATCH_SIZE, _scan_cursor, _scan_cycle_complete = old_batch, old_cursor, old_complete
+        _scan_pass_number, _scan_pass_started_at = old_pass, old_started
+        _scan_progress_file, _market_selection_file = old_progress_file, old_selection_file
+        try: Path("/tmp/autotrading_v597_scan_status_test.json").unlink()
+        except FileNotFoundError: pass
+        checks.append("full-universe rotating batches + explicit selected markets + execution-only cap/cooldown/pause reasons")
+
+        old_daily = MAX_DAILY_API_SPEND_USD
+        MAX_DAILY_API_SPEND_USD = 0.0015
+        rid3, err3 = reserve_api_budget(0.001)
+        assert rid3 and err3 is None, f"first hard-cap reservation failed: {err3}"
+        rid4, err4 = reserve_api_budget(0.001)
+        assert rid4 is None and "Daily API budget cap" in err4, f"daily hard cap not enforced: {err4}"
+        release_api_budget(rid3)
+        MAX_DAILY_API_SPEND_USD = old_daily
+        checks.append("daily hard-cap rejection")
+    finally:
+        test_con.close()
+        db_connection = original_con
+
+    print("SELF-TEST PASSED: " + ", ".join(checks))
+    print("No exchange orders and no API calls were made.")
+
+
+if __name__ == "__main__":
+    if "--self-test" in sys.argv:
+        run_self_tests()
+    else:
+        main()

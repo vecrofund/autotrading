@@ -1,0 +1,9 @@
+variant,trades,wins,losses,win_rate_pct,pnl_usdt,profit_factor
+A LONG baseline + SHORT unchanged,22,9,13,40.9,35.07,2.24
+B Volume >= 1.2 + SHORT unchanged,13,7,6,53.8,48.09,4.47
+C ADX >= 30 + SHORT unchanged,14,7,7,50.0,40.1,2.91
+D EMA20 distance >= 1.0% + SHORT unchanged,15,8,7,53.3,34.21,2.94
+E Volume >= 1.2 AND ADX >= 30 + SHORT unchanged,9,6,3,66.7,52.09,6.85
+F Volume >= 1.2 AND EMA20 >= 1.0% + SHORT unchanged,11,6,5,54.5,37.11,3.79
+G ADX >= 30 AND EMA20 >= 1.0% + SHORT unchanged,10,6,4,60.0,36.99,3.95
+H ALL THREE + SHORT unchanged,8,5,3,62.5,40.58,5.56
