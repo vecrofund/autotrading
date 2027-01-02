@@ -92,6 +92,8 @@ def _default_config():
         "hull_hma_multiplier": 2.0,
         "hull_alpha_multiplier": 2.0,
         "hull_alpha_period": 60,
+        "st_period": 10, "st_multiplier": 3.0, "st_source": "HL2",
+        "st_change_atr": True, "st_show_signals": True, "st_highlight": True,
         "hull_5m_symbol_limit": max(0, min(1000, int(os.getenv("HULL_ALPHA_5M_SYMBOL_LIMIT", "0")))),
         "hull_5m_poll_seconds": max(20, int(os.getenv("HULL_ALPHA_5M_POLL_SECONDS", "60"))),
         "hull_5m_max_entry_delay_seconds": max(30, int(os.getenv("HULL_ALPHA_5M_MAX_ENTRY_DELAY_SECONDS", "120"))),
@@ -133,6 +135,8 @@ def _default_config():
 
 
 _HULL_CONFIG_RANGES = {
+    "st_period": (1, 299, True),
+    "st_multiplier": (0.1, 100.0, False),
     "hull_hma_length": (2, 200, True),
     "hull_hma_multiplier": (0.1, 5.0, False),
     "hull_alpha_multiplier": (0.1, 5.0, False),
@@ -163,12 +167,13 @@ _HULL_CONFIG_RANGES = {
     "hull_cooldown_minutes": (0, 1440, True),
     "hull_15m_max_hold_hours": (0.0, 168.0, False),
 }
-_HULL_BOOLEAN_CONFIG_KEYS = {"hull_5m_require_mtf_alignment"}
+_HULL_BOOLEAN_CONFIG_KEYS = {"hull_5m_require_mtf_alignment", "st_change_atr", "st_show_signals", "st_highlight"}
+_ST_SOURCES = ("HL2", "OPEN", "HIGH", "LOW", "CLOSE", "HLC3", "OHLC4")
 
 
 def hull_config():
     cfg = load_config()
-    keys = set(_HULL_CONFIG_RANGES) | _HULL_BOOLEAN_CONFIG_KEYS
+    keys = set(_HULL_CONFIG_RANGES) | _HULL_BOOLEAN_CONFIG_KEYS | {"st_source"}
     return {
         "settings": {key: cfg[key] for key in sorted(keys)},
         "enabled": {
@@ -181,11 +186,16 @@ def hull_config():
 def update_hull_config(updates):
     if not isinstance(updates, dict) or not updates:
         raise ValueError("Pateik bent vieną HULL nustatymą.")
-    unknown = set(updates) - set(_HULL_CONFIG_RANGES) - _HULL_BOOLEAN_CONFIG_KEYS
+    unknown = set(updates) - set(_HULL_CONFIG_RANGES) - _HULL_BOOLEAN_CONFIG_KEYS - {"st_source"}
     if unknown:
         raise ValueError(f"Nežinomi HULL nustatymai: {', '.join(sorted(map(str, unknown)))}")
     validated = {}
     for key, value in updates.items():
+        if key == "st_source":
+            if value not in _ST_SOURCES:
+                raise ValueError("Netinkamas Supertrend kainos šaltinis.")
+            validated[key] = value
+            continue
         if key in _HULL_BOOLEAN_CONFIG_KEYS:
             if not isinstance(value, bool):
                 raise ValueError(f"{key} turi būti loginė reikšmė.")

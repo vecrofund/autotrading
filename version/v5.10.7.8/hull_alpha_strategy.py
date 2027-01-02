@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 import numpy as np
 import pandas as pd
 
+from indicators import configured_supertrend
+
 
 def _wma(values: pd.Series, length: int) -> pd.Series:
     if length < 1:
@@ -132,7 +134,21 @@ def indicator_signals(
     )
 
 
-def live_indicators(candles: pd.DataFrame, signals: pd.DataFrame) -> dict:
+def supertrend_snapshot(candles, settings):
+    st = configured_supertrend(candles, settings or {})
+    last = st[-1] or {}
+    flip = next((i for i in range(len(st) - 1, -1, -1) if st[i] and st[i]["signal"]), None)
+    label_ts = None
+    if flip is not None:
+        ms = int(candles["close_time"].iloc[flip])
+        label_ts = datetime.fromtimestamp(ms / 1000, tz=timezone.utc).isoformat()
+    return {
+        "st_direction": last.get("direction"), "st_value": last.get("value"),
+        "st_label": st[flip]["signal"] if flip is not None else None, "st_label_ts": label_ts,
+    }
+
+
+def live_indicators(candles: pd.DataFrame, signals: pd.DataFrame, settings=None) -> dict:
     """Keep the chart label separate from the strategy's next-bar confirmation."""
     last = signals.iloc[-1]
     closes = candles["close_time"].to_numpy()
@@ -156,6 +172,7 @@ def live_indicators(candles: pd.DataFrame, signals: pd.DataFrame) -> dict:
         "hull_direction": hull_direction,
         "hull": float(last["hull"]) if pd.notna(last["hull"]) else None,
         "alpha_trend": float(last["alpha_trend"]) if pd.notna(last["alpha_trend"]) else None,
+        **supertrend_snapshot(candles, settings),
         "label": label, "label_ts": label_ts,
         "confirmed": confirmed, "confirmed_ts": confirmed_ts,
     }

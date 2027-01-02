@@ -1,0 +1,5 @@
+signal_time,symbol,interval,direction,supertrend,passes_st
+2027-01-02 16:15,JELLYJELLYUSDT,15m,SHORT,DOWN,True
+2027-01-02 16:45,BARDUSDT,15m,LONG,UP,True
+2027-01-02 19:00,BICOUSDT,15m,LONG,UP,True
+2027-01-02 20:00,ASTERUSDT,15m,LONG,UP,True

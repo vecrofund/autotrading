@@ -134,7 +134,8 @@ class LiveHullAnalysisTests(unittest.TestCase):
             html = client.get("/").get_data(as_text=True)
             panel = html.split('data-panel="ai" style=', 1)[1].split('</table>', 1)[0]
             self.assertIn(">Live analize</div>", panel)
-            self.assertIn(">Analizės laikas</th><th>Rinka</th>", panel)
+            self.assertIn('<th aria-sort="descending"><button type="button" id="liveTimeSort"', panel)
+            self.assertIn(">Analizės laikas</button></th><th>Rinka</th>", panel)
             self.assertIn("<th>PAPER sprendimas</th>", panel)
             for title in ("Šaltinis", "Signalas", "Būsena", "Kokybė"):
                 self.assertNotIn(f"<th>{title}</th>", panel)

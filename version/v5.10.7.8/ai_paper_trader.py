@@ -296,6 +296,11 @@ def db():
         label TEXT, label_ts TEXT, confirmed TEXT, confirmed_ts TEXT,
         PRIMARY KEY(symbol,timeframe)
     )""")
+    live_cols = {r[1] for r in con.execute("PRAGMA table_info(hull_live_indicators)")}
+    for name, kind in (("st_direction", "TEXT"), ("st_value", "REAL"),
+                       ("st_label", "TEXT"), ("st_label_ts", "TEXT")):
+        if name not in live_cols:
+            con.execute(f"ALTER TABLE hull_live_indicators ADD COLUMN {name} {kind}")
     con.execute("""CREATE TABLE IF NOT EXISTS hull_market_candles (
         strategy_key TEXT NOT NULL,
         symbol TEXT NOT NULL,
@@ -430,6 +435,10 @@ def db():
                         START_BALANCE, used_margin)
     # One-time fee migration for currently open positions from legacy 0.10% to Bybit VIP0 taker 0.055%.
     con.execute("CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    # Older signal/stop records valued other positions at entry. Mark their
+    # boundary once so the chart can distinguish them without rewriting history.
+    con.execute("""INSERT OR IGNORE INTO app_meta(key,value)
+                   SELECT 'legacy_equity_last_rowid', COALESCE(MAX(rowid),0) FROM decisions""")
     fee_migrated = con.execute("SELECT value FROM app_meta WHERE key='bybit_vip0_fee_migration_v1'").fetchone()
     if fee_migrated is None:
         wallet = float(con.execute("SELECT cash FROM portfolio WHERE id=1").fetchone()["cash"])
@@ -1225,7 +1234,45 @@ def _hull_scan_symbols(candidate_symbols, symbol_limit, open_symbols):
     ))
 
 
-def _hull_scan_parallel(symbols, timeframe, cfg, latest):
+def _fill_missing_supertrend(con, symbol, timeframe, stamp, bars, cfg):
+    """Enrich an existing live row only. Never replay a trading decision."""
+    st = hull_alpha_strategy.supertrend_snapshot(bars, cfg)
+    con.execute("""UPDATE hull_live_indicators SET st_direction=:st_direction,
+                   st_value=:st_value, st_label=:st_label, st_label_ts=:st_label_ts
+                   WHERE symbol=:symbol AND timeframe=:tf AND candle_ts=:stamp
+                   AND st_direction IS NULL""", dict(st, symbol=symbol, tf=timeframe, stamp=stamp))
+
+
+def _warm_supertrend_15m(con):
+    """Use a full contiguous local window on upgrade, without extra Bybit requests."""
+    missing = con.execute("""SELECT strategy_key,symbol,candle_ts FROM hull_live_indicators
+                             WHERE timeframe='15m' AND st_direction IS NULL""").fetchall()
+    if not missing:
+        return
+    cfg = strategy_forward.load_config()
+    for key, symbol, stamp in missing:
+        rows = {r[0]: tuple(r)[1:] for r in con.execute(
+            """SELECT candle_ts,open,high,low,close FROM market_candles WHERE symbol=?
+               AND candle_ts<=? ORDER BY candle_ts DESC LIMIT 299""", (symbol, stamp))}
+        for r in con.execute(
+            """SELECT candle_ts,open,high,low,close FROM hull_market_candles WHERE strategy_key=?
+               AND symbol=? AND candle_ts<=? ORDER BY candle_ts DESC LIMIT 299""", (key, symbol, stamp)):
+            rows[r[0]] = tuple(r)[1:]
+        times = sorted(rows)[-299:]
+        if len(times) != 299 or times[-1] != stamp:
+            continue
+        ms = [round(datetime.fromisoformat(t).timestamp() * 1000) for t in times]
+        if any(b - a != 900000 for a, b in zip(ms, ms[1:])):
+            continue
+        bars = pd.DataFrame([rows[t] for t in times], columns=["open", "high", "low", "close"])
+        if not np.isfinite(bars.to_numpy(dtype=float)).all():
+            continue
+        bars["close_time"] = ms
+        _fill_missing_supertrend(con, symbol, "15m", stamp, bars, cfg)
+    con.commit()
+
+
+def _hull_scan_parallel(symbols, timeframe, cfg, latest, missing_st=()):
     """Fetch and analyse each market in one worker. Only PAPER execution is serialized."""
     analyse = {"5m": _hull_scan_5m_symbol, "15m": _hull_scan_15m_symbol}[timeframe]
     symbols = list(dict.fromkeys(str(s).strip().upper() for s in symbols if str(s).strip()))
@@ -1234,7 +1281,16 @@ def _hull_scan_parallel(symbols, timeframe, cfg, latest):
 
     def scan(symbol):
         bars = candles(symbol, timeframe)
-        analyse(symbol, bars, cfg, latest.get(symbol))
+        stamp = latest.get(symbol)
+        if symbol in missing_st and stamp and not bars.empty and int(bars.iloc[-1].close_time) == round(datetime.fromisoformat(stamp).timestamp() * 1000):
+            con = _main_paper_connection()
+            try:
+                _fill_missing_supertrend(con, symbol, timeframe, stamp, bars, cfg)
+                con.commit()
+            finally:
+                con.close()
+            return
+        analyse(symbol, bars, cfg, stamp)
 
     # Submit open positions first. A slow fetch or MTF check only occupies its
     # own worker. Futures retain no candle frames once analysis has finished.
@@ -1348,7 +1404,7 @@ def _hull_scan_5m_symbol(symbol, raw5, hull_settings, stored_ts):
                         f"Closed 5m signal is stale ({age_seconds:.0f}s old; "
                         f"limit {hull_settings['hull_5m_max_entry_delay_seconds']}s)."
                     )
-            signal["live_indicators"] = hull_alpha_strategy.live_indicators(raw5, signal_rows)
+            signal["live_indicators"] = hull_alpha_strategy.live_indicators(raw5, signal_rows, hull_settings)
         signal_close = float(candle.close)
         if last5 is None:
             atr = max(
@@ -1494,7 +1550,7 @@ def _hull_scan_15m_symbol(symbol, raw15, cfg, stored_ts):
                 "passed": passed,
                 "reason": reason,
                 "hull_direction": hull_direction,
-                "live_indicators": hull_alpha_strategy.live_indicators(raw15, signal_rows)
+                "live_indicators": hull_alpha_strategy.live_indicators(raw15, signal_rows, cfg)
                 if latest else None,
             },
             max_entry_delay_seconds=cfg["hull_15m_max_entry_delay_seconds"],
@@ -1521,7 +1577,7 @@ def _hull_alpha_paper_monitor():
             eligible = _hull_scan_symbols(
                 candidates, cfg["hull_5m_symbol_limit"], scan_state["open_symbols"],
             ) if enabled else []
-            scanned = _hull_scan_parallel(eligible, "5m", cfg, scan_state["latest"])
+            scanned = _hull_scan_parallel(eligible, "5m", cfg, scan_state["latest"], scan_state.get("missing_st", ()))
         except Exception as scan_error:
             logging.exception("Hull+AlphaTrend 5m main PAPER monitor failed: %s", scan_error)
         elapsed = time.monotonic() - started
@@ -1553,7 +1609,7 @@ def _hull_alpha_15m_paper_monitor():
             eligible = _hull_scan_symbols(
                 candidates, cfg["hull_15m_symbol_limit"], scan_state["open_symbols"],
             ) if enabled else []
-            scanned = _hull_scan_parallel(eligible, "15m", cfg, scan_state["latest"])
+            scanned = _hull_scan_parallel(eligible, "15m", cfg, scan_state["latest"], scan_state.get("missing_st", ()))
         except Exception as scan_error:
             logging.exception("Hull+AlphaTrend 15m PAPER monitor failed: %s", scan_error)
         elapsed = time.monotonic() - started
@@ -2205,7 +2261,13 @@ def local_entry_analysis_v22(direction, indicators, timeframes, lens_reviews):
     }
 
 
-def portfolio_equity(con, price_map=None):
+def _decision_equity(con):
+    """Chart telemetry only. Use one ticker snapshot for every open position."""
+    quotes = _ticker_cache if time.time() - _ticker_cache_at <= 2 * TICKER_REFRESH_SECONDS else {}
+    return portfolio_equity(con, quotes, require_quotes=True)
+
+
+def portfolio_equity(con, price_map=None, *, require_quotes=False):
     """Mark PAPER equity conservatively; reject malformed live-position state."""
     portfolio_row = con.execute("SELECT cash FROM portfolio WHERE id=1").fetchone()
     if portfolio_row is None:
@@ -2242,6 +2304,8 @@ def portfolio_equity(con, price_map=None):
                 or qty <= 0 or entry <= 0 or margin < 0 or entry_fee < 0):
             raise ValueError(f"Portfolio equity unavailable: invalid qty/entry/margin/fee for {symbol}")
 
+        if require_quotes and quotes.get(symbol) in (None, ""):
+            return None  # The decision is valid, but no complete chart point is available.
         raw_mark = quotes.get(symbol, entry)
         if raw_mark in (None, ""):
             raw_mark = entry
@@ -2681,7 +2745,7 @@ def process_three_stage_exit_candles(con, symbol, position_row, raw_candles):
         if result["changed"]:
             reason = (f"THREE-STAGE {result['stage']} | stop ratcheted to {result['stop']:.10f} | "
                       f"peak={result['peak_price']:.10f} trough={result['trough_price']:.10f}")
-            eq = portfolio_equity(con, {symbol: float(candle.close)})
+            eq = _decision_equity(con)
             con.execute("INSERT INTO decisions VALUES(?,?,?,?,?,?,?,?,?)",
                         (datetime.now(timezone.utc).isoformat(), symbol, "UPDATE", 1.0, reason,
                          float(candle.close), float(result["stop"]), None, eq))
@@ -3093,7 +3157,10 @@ def hull_main_scan_state(strategy_key):
                 (strategy_key,),
             )
         ]
-        return {"latest": latest, "open_symbols": open_symbols}
+        missing = {r[0] for r in con.execute(
+            "SELECT symbol FROM hull_live_indicators WHERE strategy_key=? AND st_direction IS NULL",
+            (strategy_key,))}
+        return {"latest": latest, "open_symbols": open_symbols, "missing_st": missing}
     finally:
         con.close()
 
@@ -3261,7 +3328,7 @@ def restore_hull_time_stopped_main_position(symbol):
                  f"Restored migrated HULL 15m position from HULL_TIME_STOP trade {closed_trade_id}; "
                  f"original entry {entry:.10g}, SL {stop:.10g}, TP {float(trade['target']):.10g}. "
                  "Close accounting reversed; no exchange order.",
-                 entry, stop, trade["target"], equity),
+                 entry, stop, trade["target"], _decision_equity(con)),
             )
             con.commit()
             logging.warning(
@@ -3372,7 +3439,7 @@ def _close_position_partial(con, symbol, trigger_price, fraction, reason, fee_ra
         )
         if updated.rowcount != 1:
             raise RuntimeError("Position changed during atomic partial close.")
-        equity = portfolio_equity(con, {symbol: float(trigger_price)})
+        equity = _decision_equity(con)
         con.execute(
             "INSERT INTO decisions VALUES(?,?,?,?,?,?,?,?,?)",
             (ts, symbol, "UPDATE", 1.0, str(reason), float(trigger_price),
@@ -3443,7 +3510,7 @@ def _manage_hull_main_position(con, strategy_key, symbol, candle_ts, ohlc, atr, 
                 "INSERT INTO decisions VALUES(?,?,?,?,?,?,?,?,?)",
                 (datetime.now(timezone.utc).isoformat(), symbol, "UPDATE", 1.0,
                  f"HULL {row['strategy_timeframe']} target reached; fee-adjusted stop moved to breakeven.",
-                 float(target), new_stop, target, portfolio_equity(con, {symbol: float(target)})),
+                 float(target), new_stop, target, _decision_equity(con)),
             )
             con.commit()
         return False
@@ -3482,7 +3549,7 @@ def _manage_hull_main_position(con, strategy_key, symbol, candle_ts, ohlc, atr, 
                     f"HULL 15m +{breakeven_roi_pct:.1f}% MARGIN ROI reached; "
                     f"fee-adjusted breakeven stop moved to {new_stop:.10g}."
                 )
-                equity = portfolio_equity(con, {symbol: close})
+                equity = _decision_equity(con)
                 con.execute(
                     "INSERT INTO decisions VALUES(?,?,?,?,?,?,?,?,?)",
                     (datetime.now(timezone.utc).isoformat(), symbol, "UPDATE", 1.0,
@@ -3523,7 +3590,7 @@ def _manage_hull_main_position(con, strategy_key, symbol, candle_ts, ohlc, atr, 
                 "INSERT INTO decisions VALUES(?,?,?,?,?,?,?,?,?)",
                 (datetime.now(timezone.utc).isoformat(), symbol, "UPDATE", 1.0,
                  f"HULL post-TP ATR trail tightened to {new_stop:.10f} ({trail_atr:.2f} ATR).",
-                 close, new_stop, target, portfolio_equity(con, {symbol: close})),
+                 close, new_stop, target, _decision_equity(con)),
             )
 
     peak = max(float(row["exit_peak_price"] or row["entry"]), high)
@@ -3607,10 +3674,13 @@ def process_hull_main_candle(strategy_key, symbol, candle_ts, ohlc, features, si
                 con.execute(
                     """INSERT OR REPLACE INTO hull_live_indicators
                     (strategy_key,symbol,timeframe,candle_ts,hull_direction,hull,alpha_trend,
-                     label,label_ts,confirmed,confirmed_ts)
+                     label,label_ts,confirmed,confirmed_ts,st_direction,st_value,st_label,st_label_ts)
                     VALUES(:strategy_key,:symbol,:timeframe,:candle_ts,:hull_direction,:hull,
-                           :alpha_trend,:label,:label_ts,:confirmed,:confirmed_ts)""",
-                    dict(live, strategy_key=strategy_key, symbol=symbol, timeframe=timeframe, candle_ts=ts),
+                           :alpha_trend,:label,:label_ts,:confirmed,:confirmed_ts,
+                           :st_direction,:st_value,:st_label,:st_label_ts)""",
+                    {"st_direction": None, "st_value": None, "st_label": None, "st_label_ts": None,
+                     **live, "strategy_key": strategy_key, "symbol": symbol, "timeframe": timeframe,
+                     "candle_ts": ts},
                 )
             con.execute(
                 """INSERT OR REPLACE INTO hull_market_candles
@@ -3737,7 +3807,7 @@ def process_hull_main_candle(strategy_key, symbol, candle_ts, ohlc, features, si
                 action = "BUY" if direction == "LONG" else "SELL"
                 gate_passed = int(opened)
                 rationale = f"HULL {timeframe} {status}: {reason}"[:900]
-                equity = portfolio_equity(con, {symbol: entry_price})
+                equity = _decision_equity(con)
                 con.execute(
                     """INSERT INTO market_snapshots
                     (ts,symbol,price,rsi,adx,atr,volume_ratio,action,confidence,gate_passed,
@@ -3959,7 +4029,7 @@ def migrate_hull_forward_positions_to_main(con):
                 "VALUES(?,?,?,?,?,?)",
                 (int(source["id"]), strategy_key, symbol, entry_ts, now, source_json),
             )
-            equity = portfolio_equity(con)
+            equity = _decision_equity(con)
             con.execute(
                 "INSERT INTO decisions VALUES(?,?,?,?,?,?,?,?,?)",
                 (now, symbol, "HULL_MIGRATED", 0.0, reason, entry, stop, target, equity),
@@ -4131,6 +4201,11 @@ def main():
     global db_connection
     con = db()
     db_connection = con
+    try:
+        _warm_supertrend_15m(con)
+    except Exception:
+        con.rollback()
+        logging.exception("Initial Supertrend display unavailable until the next scan")
     # Load all linear ticker snapshots first so an optional universe cap is
     # selected by real 24h turnover, not alphabetical fallback on first boot.
     refresh_ticker_cache(force=True)
@@ -4340,7 +4415,7 @@ def main():
                             be_stop=min(old_stop,be_stop)
                         con.execute("UPDATE state SET stop=?,target=NULL,tp_activated=1 WHERE symbol=?",(be_stop,symbol))
                         con.commit()
-                        eq=portfolio_equity(con,{symbol:current_price})
+                        eq=_decision_equity(con)
                         con.execute("INSERT INTO decisions VALUES(?,?,?,?,?,?,?,?,?)",
                             (datetime.now(timezone.utc).isoformat(),symbol,"UPDATE",1.0,
                              "POSITION MANAGEMENT: TP reached; protective SL moved to fee-adjusted breakeven; position remains open",
@@ -4431,7 +4506,7 @@ def main():
                     if tightened:
                         con.execute("UPDATE state SET stop=? WHERE symbol=?", (new_trail_stop, symbol))
                         trail_ts = datetime.now(timezone.utc).isoformat()
-                        trail_eq = portfolio_equity(con, {symbol: trail_reference})
+                        trail_eq = _decision_equity(con)
                         trail_reason = (
                             f"POSITION MANAGEMENT: post-TP ATR trailing stop tightened to {new_trail_stop:.10f} "
                             f"({POST_TP_TRAIL_ATR:.2f} ATR); fee-adjusted breakeven floor preserved; full position remains open"
@@ -4547,7 +4622,7 @@ def main():
                             if valid:
                                 con.execute("UPDATE state SET stop=? WHERE symbol=?",(ns,symbol)); con.commit()
                                 protect_ts=datetime.now(timezone.utc).isoformat()
-                                protect_eq=portfolio_equity(con,{symbol:price})
+                                protect_eq=_decision_equity(con)
                                 con.execute("INSERT INTO decisions VALUES(?,?,?,?,?,?,?,?,?)",
                                     (protect_ts,symbol,"UPDATE",float(decision.get("confidence",0.86)),
                                      str(decision.get("rationale","PROFIT_PROTECTION"))+f" | fee-adjusted stop={ns:.10f}",
@@ -4759,12 +4834,7 @@ def main():
                      float(last.volume)/max(float(last.vol_sma20),1e-12),
                      float(last.support_20),float(last.resistance_20),action,float(decision["confidence"]),
                      int(allowed),gate_reason,held_direction,decision["rationale"]))
-                prices={symbol:price}
-                other=con.execute("SELECT symbol FROM state WHERE qty>0 AND symbol<>?",(symbol,)).fetchall()
-                for r in other:
-                    try: prices[r["symbol"]]=live_price(r["symbol"])
-                    except Exception: pass
-                eq=portfolio_equity(con,prices)
+                eq = _decision_equity(con)
                 con.execute("UPDATE state SET last_candle=? WHERE symbol=?",(candle_id,symbol))
                 saved_reason=decision["rationale"]
                 if action in {"BUY","SELL"} and not allowed:
@@ -4772,8 +4842,9 @@ def main():
                 con.execute("INSERT INTO decisions VALUES(?,?,?,?,?,?,?,?,?)",
                     (ts,symbol,decision["action"],decision["confidence"],saved_reason,price,stop,target,eq))
                 con.commit()
-                logging.info("%s Bybit 15m CLOSED | price=%.8f AI=%s conf=%.2f | equity=%.2f | %s",
-                             symbol,price,decision["action"],decision["confidence"],eq,decision["rationale"])
+                logging.info("%s Bybit 15m CLOSED | price=%.8f AI=%s conf=%.2f | equity=%s | %s",
+                             symbol,price,decision["action"],decision["confidence"],
+                             f"{eq:.2f}" if eq is not None else "N/A",decision["rationale"])
             except Exception as e:
                 logging.exception("%s cycle failed: %s",symbol,e)
             if SCAN_BATCH_PAUSE_SECONDS > 0:

@@ -145,3 +145,63 @@ def bybit_rows_to_frame(rows) -> pd.DataFrame:
 def compute_features_from_bybit_rows(rows) -> pd.DataFrame:
     """Compute exactly the same features for Bybit kline rows as the trading engine."""
     return compute_features(bybit_rows_to_frame(rows))
+
+
+def configured_supertrend(ohlc, settings):
+    """Use the same closed-bar inputs in the dashboard and both scanners."""
+    h, l, c = (np.asarray(ohlc[k], dtype=float) for k in ("high", "low", "close"))
+    source = settings.get("st_source", "HL2")
+    if source == "HL2":
+        prices = (h + l) / 2
+    elif source == "HLC3":
+        prices = (h + l + c) / 3
+    elif source == "OHLC4":
+        prices = (h + l + c + np.asarray(ohlc["open"], dtype=float)) / 4
+    else:
+        prices = np.asarray(ohlc[source.lower()], dtype=float)
+    return pine_supertrend(h, l, c, source=prices, period=settings.get("st_period", 10),
+                           multiplier=settings.get("st_multiplier", 3.0),
+                           change_atr=settings.get("st_change_atr", True))
+
+
+def pine_supertrend(high, low, close, *, period=10, multiplier=3.0, source=None, change_atr=True):
+    """Pine v4 Supertrend, aligned to input candles. Independent of LOCAL scoring."""
+    if period < 1 or not np.isfinite(multiplier) or multiplier <= 0:
+        raise ValueError("Invalid Supertrend ATR parameters")
+    n = len(close)
+    if len(high) != n or len(low) != n or (source is not None and len(source) != n):
+        raise ValueError("Inconsistent Supertrend inputs")
+    result = [None] * n
+    ranges = []
+    atr = up = down = prev_close = None
+    trend = 1
+    for i in range(n):
+        h, l, c = float(high[i]), float(low[i]), float(close[i])
+        src = (h + l) / 2 if source is None else float(source[i])
+        # atr() seeds Wilder's RMA with high-low on the first candle.
+        # Plain tr in the alternative SMA branch needs a previous close.
+        if prev_close is not None or change_atr:
+            tr = h - l if prev_close is None else max(h - l, abs(h - prev_close), abs(l - prev_close))
+            ranges.append(tr)
+            if atr is not None and change_atr:
+                atr = (atr * (period - 1) + tr) / period
+            elif len(ranges) >= period:
+                atr = sum(ranges[-period:]) / period
+        if atr is not None:
+            lower, upper = src - multiplier * atr, src + multiplier * atr
+            prior_up = lower if up is None else up
+            prior_down = upper if down is None else down
+            up = max(lower, prior_up) if prev_close is not None and prev_close > prior_up else lower
+            down = min(upper, prior_down) if prev_close is not None and prev_close < prior_down else upper
+            previous = trend
+            if trend == -1 and c > prior_down:
+                trend = 1
+            elif trend == 1 and c < prior_up:
+                trend = -1
+            result[i] = {
+                "direction": "UP" if trend == 1 else "DOWN",
+                "value": up if trend == 1 else down,
+                "signal": ("BUY" if trend == 1 else "SELL") if trend != previous and i else None,
+            }
+        prev_close = c
+    return result
