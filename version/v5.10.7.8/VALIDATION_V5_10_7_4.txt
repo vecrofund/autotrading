@@ -1,0 +1,45 @@
+V5.10.7.4 — KODO PERŽIŪROS ĮRAŠAS
+=================================
+
+Peržiūros data: 2026-12-29
+Aktyvi nuoroda: current -> version/v5.10.7.4
+Peržiūros apimtis: V5.10.7.3 ir V5.10.7.4 šaltinių skirtumai, aktyvios versijos
+konfigūracija ir esamas skenavimo būsenos failas.
+
+KODO PAKEITIMAI
+---------------
+- Bybit klasifikatorius reikalauja `tags`, leidžia `symbolType=innovation`,
+  atmeta TradFi `symbolType` ir XAUT/PAXG.
+- Replay atrenka tik pilnus 15 min. barus, prasidėjusius po įėjimo, ir gali
+  naudoti bendrą `market_candles` istoriją kartu su pozicijos OHLC atsarga.
+- Replay deleguoja 3 etapų pozicijos valdymą į PAPER boto
+  `three_stage_exit_step()` funkciją ir nebepriskiria trūkstamos krypties LONG.
+- Šioje peržiūroje pataisytas SHORT MFE/MAE skaičiavimas. SHORT naudai matuojamas
+  judesys nuo įėjimo iki žemiausios kainos, o prieš poziciją — iki aukščiausios.
+- Replay atmeta sandorį tik kai nėra nė vieno tinkamo pilno baro; vienas pilnas
+  baras gali patikrinti fiksuotą SL/TP ir pradinį 3 etapų stopą.
+- Pataisytas `argparse` `--fee-rate` pagalbos tekstas; neekranuotas `%` neleido
+  paleisti replay įrankio net su galiojančiais argumentais.
+- DB sprendimų įrašuose rasta, kad `BLESSUSDT` ir `HOMEUSDT` įėjo 09:39 UTC,
+  bet 09:45 UTC exit valdymas apdorojo barą, prasidėjusį 09:30 UTC. PAPER exit
+  valdymas ir MFE/MAE kaupimas apriboti pilnais barais nuo įėjimo laiko.
+
+DUOMENŲ IR KONFIGŪRACIJOS PASTABOS
+---------------------------------
+- `/home/aurimas/autotrading/.env` nurodo DB_PATH į
+  `version/v5.10.7.3/paper_trading.sqlite3`, o aktyvus kodas yra V5.10.7.4.
+  Duomenų bazė šiame peržiūros etape neperkelta ir konfigūracija nepakeista.
+- Būsenos momentinė kopija: 2026-12-28 21:51 UTC — pass 67, 60/424 rinkų,
+  14,2 %, ciklas neužbaigtas, 14 atvirų pozicijų iš leistinų 20. Tai tarpinė
+  būsena, todėl iš jos negalima spręsti apie viso ciklo trukmę ar strigimą.
+- Replay rezultatai ribojami faktinio sandorio uždarymo laiku. Alternatyvi
+  politika, kuri laikytų poziciją ilgiau, neturi įvertintos grąžos už šios ribos.
+
+NEPALEISTA / NEPATIKRINTA
+------------------------
+- Automatiniai testai ir `--self-test` šios peržiūros metu nepaleisti.
+- Gyvas Bybit API ir dashboard HTTP maršrutai šios peržiūros metu netikrinti.
+- Duomenų bazės `integrity_check` šios peržiūros metu neatliktas.
+- Nėra išvados apie V5.10.7.4 pelningumą ar skenerio ilgalaikį našumą.
+- Veikiantis PAPER procesas po kodo pataisos nepaleistas iš naujo; pataisa diske
+  dar neįkelta į jau veikiantį procesą.

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 LOCK = threading.RLock()
+HULL_READ_LOCK = threading.RLock()
 STRATEGY_NAMES = {
     "CURRENT_GATE": "Current Gate / LOCAL Engine",
     "CURRENT_GATE_NO_CHASE": "No-Chase",
@@ -54,7 +55,12 @@ STRATEGY_NAMES = {
     "LENS_MARKET_STRUCTURE_SHIFT": "Lens · Market Structure Shift",
     "LENS_LIQUIDATION_CASCADE": "Lens · Liquidation Cascade",
     "LENS_STATISTICAL_MOMENTUM": "Lens · Statistical Momentum",
+    "HULL_ALPHA_TREND_5M": "Hull + AlphaTrend · 5m",
+    "HULL_ALPHA_TREND_15M_TP120": "Hull + AlphaTrend · 15m TP120",
 }
+HULL_ALPHA_15M_KEY = "HULL_ALPHA_TREND_15M_TP120"
+HULL_ALPHA_5M_KEY = "HULL_ALPHA_TREND_5M"
+HULL_ALPHA_KEYS = {HULL_ALPHA_5M_KEY, HULL_ALPHA_15M_KEY}
 LIVE_REFERENCE = {
     "CURRENT_GATE",
     "LENS_TREND_ALIGNMENT", "LENS_MOMENTUM_VOLUME", "LENS_PULLBACK_ENTRY",
@@ -79,6 +85,27 @@ def _default_config():
         "initial_equity": 250.0,
         "margin_pct": 3.0,
         "leverage": 10.0,
+        "hull_15m_initial_equity": 300.0,
+        "hull_15m_margin_pct": 3.0,
+        "hull_15m_leverage": 10.0,
+        "hull_hma_length": 40,
+        "hull_hma_multiplier": 2.0,
+        "hull_alpha_multiplier": 2.0,
+        "hull_alpha_period": 60,
+        "hull_5m_symbol_limit": max(1, min(100, int(os.getenv("HULL_ALPHA_5M_SYMBOL_LIMIT", "20")))),
+        "hull_5m_poll_seconds": max(20, int(os.getenv("HULL_ALPHA_5M_POLL_SECONDS", "60"))),
+        "hull_5m_max_entry_delay_seconds": max(30, int(os.getenv("HULL_ALPHA_5M_MAX_ENTRY_DELAY_SECONDS", "120"))),
+        "hull_5m_max_entry_gap_atr": max(0.05, float(os.getenv("HULL_ALPHA_5M_MAX_ENTRY_GAP_ATR", "0.25"))),
+        "hull_5m_require_mtf_alignment": True,
+        "hull_5m_target_r": 2.0,
+        "hull_5m_margin_pct": 3.6,
+        "hull_5m_leverage": 10.0,
+        "hull_5m_max_hold_hours": 48.0,
+        "hull_15m_symbol_limit": max(1, min(100, int(os.getenv("HULL_ALPHA_15M_SYMBOL_LIMIT", "20")))),
+        "hull_15m_poll_seconds": max(30, int(os.getenv("HULL_ALPHA_15M_POLL_SECONDS", "60"))),
+        "hull_15m_max_entry_delay_seconds": max(30, int(os.getenv("HULL_ALPHA_15M_MAX_ENTRY_DELAY_SECONDS", "300"))),
+        "hull_15m_tp_roi_pct": 120.0,
+        "hull_15m_tp_fraction": 0.50,
         "stop_atr": 1.8,
         "post_tp_trail_atr": 1.5,
         "max_stop_price_pct": 6.0,
@@ -88,11 +115,138 @@ def _default_config():
         "fee_rate": 0.00055,
         "slippage": 0.00020,
         "cooldown_minutes": 30,
+        "hull_stop_atr": 1.8,
+        "hull_post_tp_trail_atr": 1.5,
+        "hull_max_stop_price_pct": 6.0,
+        "hull_max_open_positions": 3,
+        "hull_max_total_margin_pct": 10.8,
+        "hull_fee_rate": 0.00055,
+        "hull_slippage": 0.00020,
+        "hull_cooldown_minutes": 30,
+        "hull_15m_max_hold_hours": 12.0,
         "long_h_ema20_distance_pct": 2.5,
         "partial_tp_fraction": 0.30,
         "partial_tp_r": 2.0,
         "enabled": {k: True for k in EXPERIMENTS},
     }
+
+
+_HULL_CONFIG_RANGES = {
+    "hull_hma_length": (2, 200, True),
+    "hull_hma_multiplier": (0.1, 5.0, False),
+    "hull_alpha_multiplier": (0.1, 5.0, False),
+    "hull_alpha_period": (2, 300, True),
+    "hull_5m_symbol_limit": (1, 100, True),
+    "hull_5m_poll_seconds": (20, 600, True),
+    "hull_5m_max_entry_delay_seconds": (30, 600, True),
+    "hull_5m_max_entry_gap_atr": (0.05, 2.0, False),
+    "hull_5m_target_r": (0.25, 10.0, False),
+    "hull_5m_margin_pct": (0.1, 25.0, False),
+    "hull_5m_leverage": (1.0, 10.0, False),
+    "hull_5m_max_hold_hours": (0.25, 168.0, False),
+    "hull_15m_symbol_limit": (1, 100, True),
+    "hull_15m_poll_seconds": (30, 600, True),
+    "hull_15m_max_entry_delay_seconds": (30, 900, True),
+    "hull_15m_tp_roi_pct": (20.0, 1000.0, False),
+    "hull_15m_tp_fraction": (0.05, 0.95, False),
+    "hull_15m_margin_pct": (0.1, 25.0, False),
+    "hull_15m_leverage": (1.0, 10.0, False),
+    "hull_stop_atr": (0.2, 10.0, False),
+    "hull_post_tp_trail_atr": (0.2, 10.0, False),
+    "hull_max_stop_price_pct": (0.1, 20.0, False),
+    "hull_max_open_positions": (1, 20, True),
+    "hull_max_total_margin_pct": (0.1, 50.0, False),
+    "hull_fee_rate": (0.0, 0.01, False),
+    "hull_slippage": (0.0, 0.01, False),
+    "hull_cooldown_minutes": (0, 1440, True),
+    "hull_15m_max_hold_hours": (0.25, 168.0, False),
+}
+_HULL_BOOLEAN_CONFIG_KEYS = {"hull_5m_require_mtf_alignment"}
+
+
+def hull_config():
+    cfg = load_config()
+    keys = set(_HULL_CONFIG_RANGES) | _HULL_BOOLEAN_CONFIG_KEYS
+    return {
+        "settings": {key: cfg[key] for key in sorted(keys)},
+        "enabled": {
+            key: bool(cfg["enabled"].get(key, True))
+            for key in sorted(HULL_ALPHA_KEYS)
+        },
+    }
+
+
+def update_hull_config(updates):
+    if not isinstance(updates, dict) or not updates:
+        raise ValueError("Pateik bent vieną HULL nustatymą.")
+    unknown = set(updates) - set(_HULL_CONFIG_RANGES) - _HULL_BOOLEAN_CONFIG_KEYS
+    if unknown:
+        raise ValueError(f"Nežinomi HULL nustatymai: {', '.join(sorted(map(str, unknown)))}")
+    validated = {}
+    for key, value in updates.items():
+        if key in _HULL_BOOLEAN_CONFIG_KEYS:
+            if not isinstance(value, bool):
+                raise ValueError(f"{key} turi būti loginė reikšmė.")
+            validated[key] = value
+            continue
+        minimum, maximum, integer = _HULL_CONFIG_RANGES[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+            raise ValueError(f"{key} turi būti baigtinis skaičius.")
+        numeric = float(value)
+        if numeric < minimum or numeric > maximum or (integer and not numeric.is_integer()):
+            suffix = " sveikasis" if integer else ""
+            raise ValueError(f"{key} turi būti{suffix} tarp {minimum:g} ir {maximum:g}.")
+        validated[key] = int(numeric) if integer else numeric
+    with LOCK:
+        cfg = load_config()
+        cfg.update(validated)
+        short_target_return = float(cfg["hull_15m_tp_roi_pct"]) / 100.0 / float(cfg["hull_15m_leverage"])
+        if short_target_return >= 1.0 - float(cfg["hull_fee_rate"]):
+            raise ValueError("15m TP ROI ir svertas sukuria negalimą SHORT tikslinę kainą.")
+        save_config(cfg)
+    return hull_config()
+
+
+def _config_for_strategy(cfg, key):
+    if key not in HULL_ALPHA_KEYS:
+        return cfg
+    result = cfg.copy()
+    result.update({
+        "margin_pct": (
+            cfg["hull_5m_margin_pct"]
+            if key == HULL_ALPHA_5M_KEY
+            else cfg["hull_15m_margin_pct"]
+        ),
+        "leverage": (
+            cfg["hull_5m_leverage"]
+            if key == HULL_ALPHA_5M_KEY
+            else cfg["hull_15m_leverage"]
+        ),
+        "stop_atr": cfg["hull_stop_atr"],
+        "post_tp_trail_atr": cfg["hull_post_tp_trail_atr"],
+        "max_stop_price_pct": cfg["hull_max_stop_price_pct"],
+        "max_open_positions": cfg["hull_max_open_positions"],
+        "max_total_margin_pct": cfg["hull_max_total_margin_pct"],
+        "fee_rate": cfg["hull_fee_rate"],
+        "slippage": cfg["hull_slippage"],
+        "cooldown_minutes": cfg["hull_cooldown_minutes"],
+        "partial_tp_fraction": (
+            cfg["hull_15m_tp_fraction"]
+            if key == HULL_ALPHA_15M_KEY
+            else cfg["partial_tp_fraction"]
+        ),
+        "partial_tp_r": (
+            cfg["hull_5m_target_r"]
+            if key == HULL_ALPHA_5M_KEY
+            else cfg["partial_tp_r"]
+        ),
+        "max_hold_hours": (
+            cfg["hull_5m_max_hold_hours"]
+            if key == HULL_ALPHA_5M_KEY
+            else cfg["hull_15m_max_hold_hours"]
+        ),
+    })
+    return result
 
 def load_config():
     _, path = _paths()
@@ -149,6 +303,19 @@ def _db():
     _ensure_schema(con)
     return con
 
+
+def _readonly_db():
+    db_path, _ = _paths()
+    con = sqlite3.connect(
+        f"{db_path.resolve().as_uri()}?mode=ro",
+        uri=True,
+        timeout=5,
+    )
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA query_only=ON")
+    return con
+
+
 def _ensure_schema(con):
     con.executescript("""
     CREATE TABLE IF NOT EXISTS strategy_accounts(
@@ -203,6 +370,14 @@ def _ensure_schema(con):
     CREATE INDEX IF NOT EXISTS idx_lens_reviews_key_ts
       ON signal_lens_reviews(lens_key,candle_ts);
     CREATE INDEX IF NOT EXISTS idx_market_history_symbol_ts ON market_history(symbol,candle_ts);
+    CREATE TABLE IF NOT EXISTS strategy_5m_market_history(
+      symbol TEXT NOT NULL, candle_ts TEXT NOT NULL, open REAL, high REAL, low REAL,
+      close REAL NOT NULL, atr REAL, PRIMARY KEY(symbol,candle_ts)
+    );
+    CREATE TABLE IF NOT EXISTS strategy_15m_market_history(
+      symbol TEXT NOT NULL, candle_ts TEXT NOT NULL, open REAL, high REAL, low REAL,
+      close REAL NOT NULL, atr REAL, PRIMARY KEY(symbol,candle_ts)
+    );
     """)
     # Idempotent schema migration: preserve all existing Forward PAPER data.
     existing_cols = {row[1] for row in con.execute("PRAGMA table_info(strategy_positions)")}
@@ -222,15 +397,21 @@ def _ensure_schema(con):
     con.execute("UPDATE strategy_positions SET initial_qty=qty WHERE initial_qty IS NULL")
     con.execute("UPDATE strategy_positions SET initial_margin=margin WHERE initial_margin IS NULL")
     now = datetime.now(timezone.utc).isoformat()
+    defaults = _default_config()
     for key in STRATEGY_NAMES:
+        initial_equity = (
+            defaults["hull_15m_initial_equity"]
+            if key == HULL_ALPHA_15M_KEY
+            else defaults["initial_equity"]
+        )
         con.execute(
             "INSERT OR IGNORE INTO strategy_accounts(strategy_key,equity,peak_equity,realized_pnl,updated_at) VALUES(?,?,?,?,?)",
-            (key, _default_config()["initial_equity"], _default_config()["initial_equity"], 0.0, now)
+            (key, initial_equity, initial_equity, 0.0, now)
         )
         con.execute(
             "INSERT INTO strategy_equity_marks(strategy_key,ts,equity,peak_equity,drawdown_pct) "
             "SELECT ?,?,?,?,0 WHERE NOT EXISTS (SELECT 1 FROM strategy_equity_marks WHERE strategy_key=?)",
-            (key, now, _default_config()["initial_equity"], _default_config()["initial_equity"], key)
+            (key, now, initial_equity, initial_equity, key)
         )
     con.commit()
 
@@ -783,13 +964,20 @@ def _close_position(con, pos, ts, trigger_price, reason, cfg):
     return net
 
 
-def _manage_open_positions(con, symbol, candle_ts, ohlc, atr, cfg):
+def _manage_open_positions(con, symbol, candle_ts, ohlc, atr, cfg, strategy_keys=None):
     ts_dt = datetime.fromisoformat(candle_ts)
-    rows = con.execute(
-        "SELECT * FROM strategy_positions WHERE symbol=? AND status='OPEN' ORDER BY strategy_key",
-        (symbol,)
-    ).fetchall()
+    query = "SELECT * FROM strategy_positions WHERE symbol=? AND status='OPEN'"
+    params = [symbol]
+    if strategy_keys is not None:
+        keys = tuple(strategy_keys)
+        if not keys:
+            return
+        query += f" AND strategy_key IN ({','.join('?' for _ in keys)})"
+        params.extend(keys)
+    rows = con.execute(query + " ORDER BY strategy_key", params).fetchall()
+    base_cfg = cfg
     for pos in rows:
+        cfg = _config_for_strategy(base_cfg, str(pos["strategy_key"]))
         direction = str(pos["direction"]).upper()
         sign = 1 if direction == "LONG" else -1
         high, low, close = float(ohlc["high"]), float(ohlc["low"]), float(ohlc["close"])
@@ -814,11 +1002,48 @@ def _manage_open_positions(con, symbol, candle_ts, ohlc, atr, cfg):
             _close_position(con, current, candle_ts, stop, reason, cfg)
             continue
         if target_hit:
+            mode = str(pos["management_mode"] or "FULL_TRAIL").upper()
+            if mode == "FIXED_TP120":
+                current = con.execute("SELECT * FROM strategy_positions WHERE id=?", (pos["id"],)).fetchone()
+                _close_position(con, current, candle_ts, float(target), "TP120", cfg)
+                continue
+            if mode in {"TP120_PARTIAL_50_TRAIL", "TP_ROI_PARTIAL_TRAIL"} and float(pos["partial_qty"] or 0.0) <= 0.0:
+                fraction = max(0.05, min(0.95, float(cfg["partial_tp_fraction"])))
+                part_qty = float(pos["qty"]) * fraction
+                partial_fill = float(target) * (1.0 - cfg["slippage"] if sign > 0 else 1.0 + cfg["slippage"])
+                partial_gross = sign * part_qty * (partial_fill - entry)
+                partial_exit_fee = part_qty * partial_fill * float(cfg["fee_rate"])
+                allocated_entry_fee = float(pos["entry_fee"]) * fraction
+                partial_net = partial_gross - allocated_entry_fee - partial_exit_fee
+                remaining_qty = float(pos["qty"]) - part_qty
+                remaining_entry_fee = max(0.0, float(pos["entry_fee"]) - allocated_entry_fee)
+                remaining_margin = float(pos["margin"]) * (1.0 - fraction)
+                runner_stop = max(stop, float(target)) if sign > 0 else min(stop, float(target))
+                con.execute(
+                    """UPDATE strategy_positions SET qty=?,entry_fee=?,margin=?,partial_qty=partial_qty+?,
+                    partial_net_pnl_usdt=partial_net_pnl_usdt+?,partial_exit_fee=partial_exit_fee+?,
+                    partial_exit_price=?,partial_exit_ts=?,tp_activated=1,stop=?
+                    WHERE id=?""",
+                    (remaining_qty, remaining_entry_fee, remaining_margin, part_qty, partial_net,
+                     partial_exit_fee, partial_fill, candle_ts, runner_stop, pos["id"]),
+                )
+                _account_update_equity(
+                    con, pos["strategy_key"], partial_gross - partial_exit_fee, candle_ts
+                )
+                _event(
+                    con, pos["strategy_key"], symbol, pos["id"], candle_ts, "TP_ROI_PARTIAL",
+                    f"Closed {fraction * 100:.0f}% at {float(cfg.get('hull_15m_tp_roi_pct', 120.0)):g}% net margin ROI; "
+                    "runner stop locked at target. "
+                    f"Trailing starts from the next closed candle at {cfg['post_tp_trail_atr']:.2f} ATR. "
+                    f"Partial net {partial_net:+.4f} USDT.",
+                    partial_fill,
+                )
+                continue
             qty = float(pos["qty"])
             entry_fee = float(pos["entry_fee"])
             fee_rate = float(cfg["fee_rate"])
             slip = float(cfg["slippage"])
-            # 15m OHLC cannot reveal whether target or the newly activated BE
+            # OHLC cannot reveal whether target or the newly activated BE
             # was touched first inside the same candle. Use BE-first (conservative).
             if sign > 0:
                 pre_be_stop = (entry + entry_fee / qty) / ((1.0 - slip) * (1.0 - fee_rate))
@@ -830,7 +1055,6 @@ def _manage_open_positions(con, symbol, candle_ts, ohlc, atr, cfg):
                 current = con.execute("SELECT * FROM strategy_positions WHERE id=?", (pos["id"],)).fetchone()
                 _close_position(con, current, candle_ts, pre_be_stop, "TP_BE_SAME_BAR_AMBIGUOUS", cfg)
                 continue
-            mode = str(pos["management_mode"] or "FULL_TRAIL").upper()
             if mode == "PARTIAL_30_70" and float(pos["partial_qty"] or 0.0) <= 0.0:
                 fraction = max(0.05, min(0.90, float(cfg.get("partial_tp_fraction", 0.30))))
                 part_qty = qty * fraction
@@ -874,14 +1098,22 @@ def _manage_open_positions(con, symbol, candle_ts, ohlc, atr, cfg):
             else:
                 be_stop = (entry - entry_fee / qty) / ((1.0 + slip) * (1.0 + fee_rate))
                 be_stop = min(stop, be_stop)
-            con.execute("UPDATE strategy_positions SET tp_activated=1,stop=?,target=NULL WHERE id=?",
-                        (be_stop, pos["id"]))
+            historical_target = target if pos["strategy_key"] in HULL_ALPHA_KEYS else None
+            con.execute("UPDATE strategy_positions SET tp_activated=1,stop=?,target=? WHERE id=?",
+                    (be_stop, historical_target, pos["id"]))
             _event(con, pos["strategy_key"], symbol, pos["id"], candle_ts, "TP_ACTIVATED",
-                   "2R target reached; stop moved to fee-adjusted breakeven; whole virtual position remains open.", close)
+               f"{float(cfg['partial_tp_r']):g}R target reached; stop moved to fee-adjusted breakeven; "
+               "whole virtual position remains open.", target)
             continue
         if int(pos["tp_activated"] or 0):
             atr_now = max(float(atr), 0.0)
-            proposed = close - sign * float(cfg["post_tp_trail_atr"]) * atr_now
+            if str(pos["management_mode"] or "").upper() in {"TP120_PARTIAL_50_TRAIL", "TP_ROI_PARTIAL_TRAIL"}:
+                extreme = max(float(pos["highest_price"]), high) if sign > 0 else min(float(pos["lowest_price"]), low)
+                proposed = extreme - sign * float(cfg["post_tp_trail_atr"]) * atr_now
+                if target is not None:
+                    proposed = max(float(target), proposed) if sign > 0 else min(float(target), proposed)
+            else:
+                proposed = close - sign * float(cfg["post_tp_trail_atr"]) * atr_now
             new_stop = max(stop, proposed) if sign > 0 else min(stop, proposed)
             tighter = new_stop > stop + abs(stop)*1e-10 if sign > 0 else new_stop < stop - abs(stop)*1e-10
             if tighter:
@@ -892,13 +1124,35 @@ def _manage_open_positions(con, symbol, candle_ts, ohlc, atr, cfg):
             age_hours = (ts_dt - datetime.fromisoformat(pos["entry_ts"])).total_seconds() / 3600.0
         except Exception:
             age_hours = 0.0
-        if age_hours >= float(cfg["max_hold_hours"]):
+        max_hold_hours = float(cfg["max_hold_hours"])
+        if (
+            pos["strategy_key"] not in HULL_ALPHA_KEYS
+            and str(pos["management_mode"] or "").upper()
+            in {"FIXED_TP120", "TP120_PARTIAL_50_TRAIL", "TP_ROI_PARTIAL_TRAIL"}
+        ):
+            max_hold_hours = 12.0
+        if age_hours >= max_hold_hours:
             current = con.execute("SELECT * FROM strategy_positions WHERE id=?", (pos["id"],)).fetchone()
             _close_position(con, current, candle_ts, close, "TIME_STOP", cfg)
 
 
+def _fixed_roi_target_price(entry_fill, direction, leverage, fee_rate, slippage, roi_pct):
+    sign = 1 if direction == "LONG" else -1
+    target_return = float(roi_pct) / 100.0 / float(leverage)
+    if sign > 0:
+        exit_fill_ratio = (1.0 + fee_rate + target_return) / (1.0 - fee_rate)
+        target = float(entry_fill) * exit_fill_ratio / (1.0 - slippage)
+    else:
+        exit_fill_ratio = (1.0 - fee_rate - target_return) / (1.0 + fee_rate)
+        target = float(entry_fill) * exit_fill_ratio / (1.0 + slippage)
+    if not math.isfinite(target) or target <= 0:
+        raise ValueError("Fixed ROI target is invalid for the supplied fees, leverage, and direction.")
+    return target
+
+
 def _record_signal(con, key, symbol, direction, candle_ts, px, metrics, status, reason, cfg):
     try:
+        cfg = _config_for_strategy(cfg, key)
         account = _account(con, key)
         equity = max(0.0, float(account["equity"]))
         if status == "CANDIDATE":
@@ -909,7 +1163,9 @@ def _record_signal(con, key, symbol, direction, candle_ts, px, metrics, status, 
             elif float(open_rows["used"]) >= equity * float(cfg["max_total_margin_pct"]) / 100.0:
                 status, reason = "SKIPPED", "Strategy virtual portfolio reached max total MARGIN."
             else:
-                margin = equity * float(cfg["margin_pct"]) / 100.0
+                margin_pct = float(cfg["margin_pct"])
+                leverage = float(cfg["leverage"])
+                margin = equity * margin_pct / 100.0
                 available = max(0.0, equity * float(cfg["max_total_margin_pct"]) / 100.0 - float(open_rows["used"]))
                 margin = min(margin, available)
                 if margin <= 0:
@@ -923,25 +1179,32 @@ def _record_signal(con, key, symbol, direction, candle_ts, px, metrics, status, 
                         sign = 1 if direction == "LONG" else -1
                         slip = float(cfg["slippage"])
                         entry = float(px) * (1 + slip if sign > 0 else 1 - slip)
-                        notional = margin * float(cfg["leverage"])
+                        notional = margin * leverage
                         qty = notional / entry
                         fee = qty * entry * float(cfg["fee_rate"])
                         stop = entry - sign * stop_move
-                        target = entry + sign * (2.0 * stop_move)
-                        management_mode = "PARTIAL_30_70" if key == "CURRENT_GATE_PARTIAL_30_70" else "FULL_TRAIL"
+                        if key == HULL_ALPHA_15M_KEY:
+                            target = _fixed_roi_target_price(
+                                entry, direction, leverage, float(cfg["fee_rate"]),
+                                slip, float(cfg["hull_15m_tp_roi_pct"]),
+                            )
+                            management_mode = "TP_ROI_PARTIAL_TRAIL"
+                        else:
+                            target = entry + sign * (float(cfg["hull_5m_target_r"] if key == HULL_ALPHA_5M_KEY else cfg.get("partial_tp_r", 2.0)) * stop_move)
+                            management_mode = "PARTIAL_30_70" if key == "CURRENT_GATE_PARTIAL_30_70" else "FULL_TRAIL"
                         con.execute(
                             """INSERT INTO strategy_positions(strategy_key,symbol,direction,signal_ts,entry_ts,
                             entry_price,qty,margin,leverage,entry_fee,initial_stop,stop,target,tp_activated,status,
                             highest_price,lowest_price,mfe_pct,mae_pct,last_candle_ts,management_mode,initial_qty,initial_margin)
                             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,'OPEN',?,?,0,0,?,?,?,?)""",
-                            (key,symbol,direction,candle_ts,candle_ts,entry,qty,margin,cfg["leverage"],fee,stop,stop,target,
+                            (key,symbol,direction,candle_ts,candle_ts,entry,qty,margin,leverage,fee,stop,stop,target,
                              entry,entry,candle_ts,management_mode,qty,margin)
                         )
                         pos_id = con.execute("SELECT last_insert_rowid()").fetchone()[0]
                         # Entry fee is paid immediately from that strategy's virtual equity.
                         _account_update_equity(con, key, -fee, candle_ts)
                         _event(con, key, symbol, pos_id, candle_ts, "OPENED",
-                               f"{direction}; MARGIN {margin:.2f} USDT; nominal {notional:.2f}; {cfg['leverage']:.1f}x; stop {stop_pct:.2f}% price.",
+                               f"{direction}; MARGIN {margin:.2f} USDT; nominal {notional:.2f}; {leverage:.1f}x; stop {stop_pct:.2f}% price.",
                                entry)
                         return status, reason, int(pos_id)
         return status, reason, None
@@ -982,7 +1245,14 @@ def process_candle(symbol: str, candle_ts: str, ohlc: dict, features: dict,
             # analysis meaningful across the entire selected market universe.
             lens_packet = metrics.get("lens_reviews", [])
             reviews_added = _record_lens_reviews(con, lens_packet, review_ts)
-            _manage_open_positions(con,symbol,candle_ts,ohlc,metrics["atr"],cfg)
+            regular_strategy_keys = tuple(
+                key for key in STRATEGY_NAMES
+                if key not in {"HULL_ALPHA_TREND_5M", HULL_ALPHA_15M_KEY}
+            )
+            _manage_open_positions(
+                con, symbol, candle_ts, ohlc, metrics["atr"], cfg,
+                strategy_keys=regular_strategy_keys,
+            )
             _update_history(con,symbol,candle_ts,ohlc,metrics)
             added = 0
             for key, eligible in flags.items():
@@ -1031,6 +1301,490 @@ def process_candle(symbol: str, candle_ts: str, ohlc: dict, features: dict,
         finally:
             con.close()
 
+def process_hull_alpha_5m_candle(symbol: str, candle_ts: str, ohlc: dict,
+                                 features: dict, signal: dict):
+    """Record and manage only the isolated 5m Hull/AlphaTrend PAPER portfolio."""
+    key = "HULL_ALPHA_TREND_5M"
+    cfg = load_config()
+    symbol = str(symbol or "").strip().upper()
+    if not symbol:
+        raise ValueError("symbol is required")
+    ts = datetime.fromisoformat(str(candle_ts).replace("Z", "+00:00")).astimezone(timezone.utc).isoformat()
+    clean_ohlc = {name: float(ohlc[name]) for name in ("open", "high", "low", "close")}
+    if any(not math.isfinite(value) or value <= 0 for value in clean_ohlc.values()):
+        raise ValueError("5m OHLC values must be finite and positive")
+    candle_close = clean_ohlc["close"]
+    price = _num(features.get("entry_price"), candle_close)
+    if price is None or price <= 0:
+        raise ValueError("5m entry price must be finite and positive")
+    atr = _num(features.get("atr"))
+    if atr is None or atr <= 0:
+        raise ValueError("5m ATR must be finite and positive")
+    strategy_cfg = _config_for_strategy(cfg, key)
+    metrics = {
+        "price": price,
+        "atr": atr,
+        "rsi": _num(features.get("rsi")),
+        "adx": _num(features.get("adx")),
+        "volume_ratio": _num(features.get("volume_ratio")),
+        "ema20_distance_pct": _num(features.get("ema20_distance_pct")),
+    }
+    direction = str(signal.get("direction") or "").upper()
+    if direction not in {"LONG", "SHORT"}:
+        direction = ""
+    with LOCK:
+        con = _db()
+        try:
+            exists = con.execute(
+                "SELECT 1 FROM strategy_5m_market_history WHERE symbol=? AND candle_ts=?",
+                (symbol, ts),
+            ).fetchone()
+            if exists:
+                return {"duplicate": True, "signal": False}
+            con.execute(
+                """INSERT INTO strategy_5m_market_history(symbol,candle_ts,open,high,low,close,atr)
+                VALUES(?,?,?,?,?,?,?)""",
+                (symbol, ts, clean_ohlc["open"], clean_ohlc["high"], clean_ohlc["low"],
+                 candle_close, atr),
+            )
+            cutoff = (datetime.fromisoformat(ts) - timedelta(days=30)).isoformat()
+            con.execute(
+                "DELETE FROM strategy_5m_market_history WHERE symbol=? AND candle_ts<?",
+                (symbol, cutoff),
+            )
+            _manage_open_positions(
+                con, symbol, ts, clean_ohlc, atr, cfg, strategy_keys=(key,)
+            )
+            if not direction:
+                con.commit()
+                return {"duplicate": False, "signal": False}
+
+            status = "BLOCKED"
+            reason = str(signal.get("reason") or "Signal filters did not pass.")[:500]
+            pos_id = None
+            if not cfg["enabled"].get(key, True):
+                status, reason = "DISABLED", "Forward PAPER strategy is disabled."
+            elif bool(signal.get("passed")):
+                mtf_reason = (
+                    "AlphaTrend label, Hull direction, and 15m/1h/4h trends aligned."
+                    if cfg["hull_5m_require_mtf_alignment"]
+                    else "AlphaTrend and Hull aligned; higher-timeframe filter is disabled."
+                )
+                cooldown = con.execute(
+                    "SELECT exit_ts FROM strategy_positions WHERE strategy_key=? AND symbol=? "
+                    "AND status='CLOSED' ORDER BY exit_ts DESC LIMIT 1",
+                    (key, symbol),
+                ).fetchone()
+                if cooldown and cooldown["exit_ts"]:
+                    try:
+                        if datetime.fromisoformat(ts) - datetime.fromisoformat(cooldown["exit_ts"]) < timedelta(
+                            minutes=int(strategy_cfg["cooldown_minutes"])
+                        ):
+                            status, reason = "SKIPPED", "Post-exit cooldown is active for this strategy/symbol."
+                        else:
+                            status, reason = "CANDIDATE", mtf_reason
+                    except ValueError:
+                        status, reason = "CANDIDATE", mtf_reason
+                else:
+                    status, reason = "CANDIDATE", mtf_reason
+                existing = con.execute(
+                    "SELECT 1 FROM strategy_positions WHERE strategy_key=? AND symbol=? AND status='OPEN'",
+                    (key, symbol),
+                ).fetchone()
+                if existing:
+                    status, reason = "SKIPPED", "This strategy already has an open virtual position for this symbol."
+                if status == "CANDIDATE":
+                    status, reason, pos_id = _record_signal(
+                        con, key, symbol, direction, ts, price, metrics, status, reason, cfg
+                    )
+
+            detail = reason
+            if signal.get("hull_direction"):
+                detail += f" Hull={signal['hull_direction']}."
+            timeframe_trends = signal.get("timeframe_trends") or {}
+            detail += (
+                " MTF=" + "/".join(
+                    f"{tf}:{timeframe_trends.get(tf, 'UNKNOWN')}" for tf in ("15m", "1h", "4h")
+                ) + "."
+                if cfg["hull_5m_require_mtf_alignment"]
+                else " MTF=OFF."
+            )
+            con.execute(
+                """INSERT OR IGNORE INTO strategy_signals
+                (strategy_key,symbol,direction,candle_ts,price,status,reason,position_id,
+                 rsi,adx,volume_ratio,atr,ema20_distance_pct,created_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (key, symbol, direction, ts, price, status, detail[:900], pos_id,
+                 metrics["rsi"], metrics["adx"], metrics["volume_ratio"], atr,
+                 metrics["ema20_distance_pct"], datetime.now(timezone.utc).isoformat()),
+            )
+            con.commit()
+            return {"duplicate": False, "signal": True, "status": status, "position_id": pos_id}
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+
+def hull_alpha_5m_scan_state():
+    """Return persisted 5m checkpoints and open symbols for restart-safe scans."""
+    key = "HULL_ALPHA_TREND_5M"
+    with LOCK:
+        con = _db()
+        try:
+            latest = {
+                str(row["symbol"]): str(row["candle_ts"])
+                for row in con.execute(
+                    "SELECT symbol,MAX(candle_ts) candle_ts FROM strategy_5m_market_history GROUP BY symbol"
+                ).fetchall()
+            }
+            open_symbols = [
+                str(row["symbol"])
+                for row in con.execute(
+                    "SELECT DISTINCT symbol FROM strategy_positions WHERE strategy_key=? AND status='OPEN'",
+                    (key,),
+                ).fetchall()
+            ]
+            return {"latest": latest, "open_symbols": open_symbols}
+        finally:
+            con.close()
+
+
+def process_hull_alpha_15m_candle(symbol: str, candle_ts: str, ohlc: dict,
+                                  features: dict, signal: dict):
+    """Record and manage the isolated no-MTF 15m HULL/AlphaTrend PAPER portfolio."""
+    key = HULL_ALPHA_15M_KEY
+    cfg = load_config()
+    symbol = str(symbol or "").strip().upper()
+    if not symbol:
+        raise ValueError("symbol is required")
+    ts = datetime.fromisoformat(str(candle_ts).replace("Z", "+00:00")).astimezone(timezone.utc).isoformat()
+    clean_ohlc = {name: float(ohlc[name]) for name in ("open", "high", "low", "close")}
+    if any(not math.isfinite(value) or value <= 0 for value in clean_ohlc.values()):
+        raise ValueError("15m OHLC values must be finite and positive")
+    price = _num(features.get("entry_price"), clean_ohlc["close"])
+    atr = _num(features.get("atr"))
+    if price is None or price <= 0:
+        raise ValueError("15m entry price must be finite and positive")
+    if atr is None or atr <= 0:
+        raise ValueError("15m ATR must be finite and positive")
+    strategy_cfg = _config_for_strategy(cfg, key)
+    metrics = {
+        "price": price,
+        "atr": atr,
+        "rsi": _num(features.get("rsi")),
+        "adx": _num(features.get("adx")),
+        "volume_ratio": _num(features.get("volume_ratio")),
+        "ema20_distance_pct": _num(features.get("ema20_distance_pct")),
+    }
+    direction = str(signal.get("direction") or "").upper()
+    if direction not in {"LONG", "SHORT"}:
+        direction = ""
+    with LOCK:
+        con = _db()
+        try:
+            exists = con.execute(
+                "SELECT 1 FROM strategy_15m_market_history WHERE symbol=? AND candle_ts=?",
+                (symbol, ts),
+            ).fetchone()
+            if exists:
+                return {"duplicate": True, "signal": False}
+            con.execute(
+                """INSERT INTO strategy_15m_market_history(symbol,candle_ts,open,high,low,close,atr)
+                VALUES(?,?,?,?,?,?,?)""",
+                (symbol, ts, clean_ohlc["open"], clean_ohlc["high"], clean_ohlc["low"],
+                 clean_ohlc["close"], atr),
+            )
+            cutoff = (datetime.fromisoformat(ts) - timedelta(days=30)).isoformat()
+            con.execute(
+                "DELETE FROM strategy_15m_market_history WHERE symbol=? AND candle_ts<?",
+                (symbol, cutoff),
+            )
+            _manage_open_positions(
+                con, symbol, ts, clean_ohlc, atr, cfg, strategy_keys=(key,)
+            )
+            if not direction:
+                con.commit()
+                return {"duplicate": False, "signal": False}
+
+            status = "BLOCKED"
+            reason = str(signal.get("reason") or "Signal filters did not pass.")[:500]
+            pos_id = None
+            if not cfg["enabled"].get(key, True):
+                status, reason = "DISABLED", "Forward PAPER strategy is disabled."
+            elif bool(signal.get("passed")):
+                cooldown = con.execute(
+                    "SELECT exit_ts FROM strategy_positions WHERE strategy_key=? AND symbol=? "
+                    "AND status='CLOSED' ORDER BY exit_ts DESC LIMIT 1",
+                    (key, symbol),
+                ).fetchone()
+                if cooldown and cooldown["exit_ts"]:
+                    try:
+                        if datetime.fromisoformat(ts) - datetime.fromisoformat(cooldown["exit_ts"]) < timedelta(
+                            minutes=int(strategy_cfg["cooldown_minutes"])
+                        ):
+                            status, reason = "SKIPPED", "Post-exit cooldown is active for this strategy/symbol."
+                        else:
+                            status, reason = "CANDIDATE", "AlphaTrend label and Hull direction aligned; no MTF gate."
+                    except ValueError:
+                        status, reason = "CANDIDATE", "AlphaTrend label and Hull direction aligned; no MTF gate."
+                else:
+                    status, reason = "CANDIDATE", "AlphaTrend label and Hull direction aligned; no MTF gate."
+                existing = con.execute(
+                    "SELECT 1 FROM strategy_positions WHERE strategy_key=? AND symbol=? AND status='OPEN'",
+                    (key, symbol),
+                ).fetchone()
+                if existing:
+                    status, reason = "SKIPPED", "This strategy already has an open virtual position for this symbol."
+                if status == "CANDIDATE":
+                    status, reason, pos_id = _record_signal(
+                        con, key, symbol, direction, ts, price, metrics, status, reason, cfg
+                    )
+
+            detail = reason
+            if signal.get("hull_direction"):
+                detail += f" Hull={signal['hull_direction']}."
+            con.execute(
+                """INSERT OR IGNORE INTO strategy_signals
+                (strategy_key,symbol,direction,candle_ts,price,status,reason,position_id,
+                 rsi,adx,volume_ratio,atr,ema20_distance_pct,created_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (key, symbol, direction, ts, price, status, detail[:900], pos_id,
+                 metrics["rsi"], metrics["adx"], metrics["volume_ratio"], atr,
+                 metrics["ema20_distance_pct"], datetime.now(timezone.utc).isoformat()),
+            )
+            con.commit()
+            return {"duplicate": False, "signal": True, "status": status, "position_id": pos_id}
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+
+
+def hull_alpha_15m_scan_state():
+    """Return persisted 15m checkpoints and open symbols for restart-safe scans."""
+    key = HULL_ALPHA_15M_KEY
+    with LOCK:
+        con = _db()
+        try:
+            latest = {
+                str(row["symbol"]): str(row["candle_ts"])
+                for row in con.execute(
+                    "SELECT symbol,MAX(candle_ts) candle_ts FROM strategy_15m_market_history GROUP BY symbol"
+                ).fetchall()
+            }
+            open_symbols = [
+                str(row["symbol"])
+                for row in con.execute(
+                    "SELECT DISTINCT symbol FROM strategy_positions WHERE strategy_key=? AND status='OPEN'",
+                    (key,),
+                ).fetchall()
+            ]
+            return {"latest": latest, "open_symbols": open_symbols}
+        finally:
+            con.close()
+
+
+def hull_paper_dashboard_data():
+    cfg = load_config()
+    result = []
+    with HULL_READ_LOCK:
+        con = _readonly_db()
+        try:
+            for key in (HULL_ALPHA_5M_KEY, HULL_ALPHA_15M_KEY):
+                timeframe = "5m" if key == HULL_ALPHA_5M_KEY else "15m"
+                history_table = (
+                    "strategy_5m_market_history"
+                    if key == HULL_ALPHA_5M_KEY
+                    else "strategy_15m_market_history"
+                )
+                account = con.execute(
+                    "SELECT equity FROM strategy_accounts WHERE strategy_key=?",
+                    (key,),
+                ).fetchone()
+                if account is None:
+                    raise RuntimeError(f"Missing Forward PAPER account for {key}.")
+                open_rows = con.execute(
+                    "SELECT * FROM strategy_positions WHERE strategy_key=? AND status='OPEN' ORDER BY entry_ts DESC",
+                    (key,),
+                ).fetchall()
+                closed = con.execute(
+                    "SELECT COUNT(*) count, "
+                    "COALESCE(SUM(CASE WHEN pnl_usdt>0 THEN 1 ELSE 0 END),0) wins, "
+                    "COALESCE(SUM(CASE WHEN pnl_usdt<0 THEN 1 ELSE 0 END),0) losses, "
+                    "COALESCE(SUM(CASE WHEN pnl_usdt>0 THEN pnl_usdt ELSE 0 END),0) gross_profit, "
+                    "COALESCE(SUM(CASE WHEN pnl_usdt<0 THEN -pnl_usdt ELSE 0 END),0) gross_loss, "
+                    "COALESCE(SUM(pnl_usdt),0) pnl "
+                    "FROM strategy_positions WHERE strategy_key=? AND status='CLOSED'",
+                    (key,),
+                ).fetchone()
+                config = _config_for_strategy(cfg, key)
+                positions = []
+                unrealized = 0.0
+                for pos in open_rows:
+                    last = con.execute(
+                        f"SELECT candle_ts,close FROM {history_table} WHERE symbol=? ORDER BY candle_ts DESC LIMIT 1",
+                        (pos["symbol"],),
+                    ).fetchone()
+                    mark = float(last["close"]) if last else None
+                    position_unrealized = None
+                    if mark is not None and float(pos["qty"]) > 0:
+                        sign = 1 if pos["direction"] == "LONG" else -1
+                        position_unrealized = (
+                            sign * float(pos["qty"]) * (mark - float(pos["entry_price"]))
+                            - float(pos["entry_fee"])
+                            - float(pos["qty"]) * mark * float(config["fee_rate"])
+                        )
+                        unrealized += position_unrealized
+                    partial_pnl = float(pos["partial_net_pnl_usdt"] or 0.0)
+                    positions.append({
+                        "id": int(pos["id"]),
+                        "symbol": str(pos["symbol"]),
+                        "direction": str(pos["direction"]),
+                        "timeframe": timeframe,
+                        "entry_ts": str(pos["entry_ts"]),
+                        "entry_price": float(pos["entry_price"]),
+                        "initial_stop": float(pos["initial_stop"]),
+                        "active_stop": float(pos["stop"]),
+                        "target": float(pos["target"]) if pos["target"] is not None else None,
+                        "tp_activated": bool(pos["tp_activated"]),
+                        "management_mode": str(pos["management_mode"] or ""),
+                        "qty": float(pos["qty"]),
+                        "margin": float(pos["margin"]),
+                        "leverage": float(pos["leverage"]),
+                        "mark_price": mark,
+                        "last_candle_ts": str(last["candle_ts"]) if last else None,
+                        "unrealized_pnl": position_unrealized,
+                        "partial_realized_pnl": partial_pnl,
+                        "net_pnl": partial_pnl + position_unrealized if position_unrealized is not None else None,
+                    })
+                count = int(closed["count"])
+                wins = int(closed["wins"])
+                losses = int(closed["losses"])
+                gross_loss = float(closed["gross_loss"])
+                gross_profit = float(closed["gross_profit"])
+                account_equity = float(account["equity"])
+                configured_margin = account_equity * float(config["margin_pct"]) / 100.0
+                partial_open = float(con.execute(
+                    "SELECT COALESCE(SUM(partial_net_pnl_usdt),0) FROM strategy_positions "
+                    "WHERE strategy_key=? AND status='OPEN'",
+                    (key,),
+                ).fetchone()[0] or 0.0)
+                result.append({
+                    "key": key,
+                    "name": STRATEGY_NAMES[key],
+                    "timeframe": timeframe,
+                    "enabled": bool(cfg["enabled"].get(key, True)),
+                    "signals": int(con.execute(
+                        "SELECT COUNT(*) FROM strategy_signals WHERE strategy_key=?",
+                        (key,),
+                    ).fetchone()[0] or 0),
+                    "open_count": len(positions),
+                    "margin_used": sum(position["margin"] for position in positions),
+                    "closed": count,
+                    "wins": wins,
+                    "losses": losses,
+                    "win_rate_pct": wins / (wins + losses) * 100.0 if wins + losses else None,
+                    "profit_factor": gross_profit / gross_loss if gross_loss else (
+                        "∞" if gross_profit > 0 else None
+                    ),
+                    "realized_pnl": float(closed["pnl"]) + partial_open,
+                    "unrealized_pnl": unrealized,
+                    "equity": account_equity,
+                    "equity_with_unrealized": account_equity + unrealized,
+                    "configured_margin_usdt": configured_margin,
+                    "configured_nominal_usdt": configured_margin * float(config["leverage"]),
+                    "configured_margin_pct": float(config["margin_pct"]),
+                    "configured_leverage": float(config["leverage"]),
+                    "last_signal_ts": con.execute(
+                        "SELECT MAX(candle_ts) FROM strategy_signals WHERE strategy_key=?",
+                        (key,),
+                    ).fetchone()[0],
+                    "positions": positions,
+                })
+            return {"strategies": result, "config": hull_config()}
+        finally:
+            con.close()
+
+
+def hull_position_chart(position_id):
+    try:
+        position_id = int(position_id)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    with HULL_READ_LOCK:
+        con = _readonly_db()
+        try:
+            pos = con.execute(
+                "SELECT * FROM strategy_positions WHERE id=? AND strategy_key IN (?,?)",
+                (position_id, HULL_ALPHA_5M_KEY, HULL_ALPHA_15M_KEY),
+            ).fetchone()
+            if pos is None:
+                return None
+            is_5m = pos["strategy_key"] == HULL_ALPHA_5M_KEY
+            timeframe = "5m" if is_5m else "15m"
+            interval_minutes = 5 if is_5m else 15
+            history_table = "strategy_5m_market_history" if is_5m else "strategy_15m_market_history"
+            entry_at = datetime.fromisoformat(str(pos["entry_ts"]))
+            start_at = entry_at - timedelta(minutes=interval_minutes * 24)
+            end_at = (
+                datetime.fromisoformat(str(pos["exit_ts"]))
+                if pos["exit_ts"]
+                else datetime.now(timezone.utc)
+            )
+            rows = con.execute(
+                f"SELECT candle_ts,open,high,low,close FROM {history_table} "
+                "WHERE symbol=? AND candle_ts>=? AND candle_ts<=? ORDER BY candle_ts LIMIT 1000",
+                (
+                    pos["symbol"],
+                    start_at.isoformat(),
+                    end_at.isoformat(),
+                ),
+            ).fetchall()
+            candles = []
+            for row in rows:
+                ts = datetime.fromisoformat(str(row["candle_ts"]))
+                candles.append({
+                    "time": int(ts.timestamp()),
+                    "open": float(row["open"]),
+                    "high": float(row["high"]),
+                    "low": float(row["low"]),
+                    "close": float(row["close"]),
+                })
+            events = [
+                {
+                    "event": str(row["event"]),
+                    "ts": str(row["ts"]),
+                    "price": float(row["price"]) if row["price"] is not None else None,
+                    "detail": str(row["detail"] or ""),
+                }
+                for row in con.execute(
+                    "SELECT event,ts,price,detail FROM strategy_events WHERE position_id=? ORDER BY ts,id",
+                    (position_id,),
+                ).fetchall()
+            ]
+            return {
+                "id": position_id,
+                "symbol": str(pos["symbol"]),
+                "direction": str(pos["direction"]),
+                "timeframe": timeframe,
+                "status": str(pos["status"]),
+                "entry_price": float(pos["entry_price"]),
+                "initial_stop": float(pos["initial_stop"]),
+                "active_stop": float(pos["stop"]),
+                "target": float(pos["target"]) if pos["target"] is not None else None,
+                "tp_activated": bool(pos["tp_activated"]),
+                "entry_ts": str(pos["entry_ts"]),
+                "exit_ts": str(pos["exit_ts"]) if pos["exit_ts"] else None,
+                "exit_price": float(pos["exit_price"]) if pos["exit_price"] is not None else None,
+                "candles": candles,
+                "events": events,
+            }
+        finally:
+            con.close()
+
+
 def toggle_strategy(key: str, enabled: bool):
     return set_strategy_enabled(key, enabled)
 
@@ -1041,6 +1795,7 @@ def dashboard_data():
         try:
             result = []
             for key, name in STRATEGY_NAMES.items():
+                strategy_cfg = _config_for_strategy(cfg, key)
                 account = _account(con,key)
                 signals = con.execute(
                     "SELECT COUNT(*) n FROM strategy_signals WHERE strategy_key=?", (key,)
@@ -1079,11 +1834,19 @@ def dashboard_data():
                 # Use latest observed candle close for current virtual P/L; no live quote requests here.
                 open_positions = con.execute("SELECT * FROM strategy_positions WHERE strategy_key=? AND status='OPEN'",(key,)).fetchall()
                 for pos in open_positions:
-                    last = con.execute("SELECT close FROM market_history WHERE symbol=? ORDER BY candle_ts DESC LIMIT 1",(pos["symbol"],)).fetchone()
+                    history_table = (
+                        "strategy_5m_market_history" if key == "HULL_ALPHA_TREND_5M"
+                        else "strategy_15m_market_history" if key == HULL_ALPHA_15M_KEY
+                        else "market_history"
+                    )
+                    last = con.execute(
+                        f"SELECT close FROM {history_table} WHERE symbol=? ORDER BY candle_ts DESC LIMIT 1",
+                        (pos["symbol"],),
+                    ).fetchone()
                     if last and float(pos["qty"])>0:
                         sign = 1 if pos["direction"]=="LONG" else -1
                         mark = float(last["close"])
-                        unrealized += sign*float(pos["qty"])*(mark-float(pos["entry_price"])) - float(pos["entry_fee"]) - float(pos["qty"])*mark*float(cfg["fee_rate"])
+                        unrealized += sign*float(pos["qty"])*(mark-float(pos["entry_price"])) - float(pos["entry_fee"]) - float(pos["qty"])*mark*float(strategy_cfg["fee_rate"])
                 first_signal_ts = con.execute(
                     "SELECT MIN(candle_ts) FROM strategy_signals WHERE strategy_key=?", (key,)
                 ).fetchone()[0]

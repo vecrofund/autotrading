@@ -18,17 +18,29 @@ ACTIVE_DB = ROOT / "version" / "v5.10.7.3" / "paper_trading.sqlite3"
 BASE_URL = "https://api.bybit.com"
 DAYS = int(os.getenv("ARCHIVE_DAYS", "30"))
 INTERVALS = {
+    "5m":  ("5", 300_000),
     "15m": ("15", 900_000),
     "1h":  ("60", 3_600_000),
     "4h":  ("240", 14_400_000),
     "1d":  ("D", 86_400_000),
 }
+DEFAULT_TIMEFRAMES = ("15m", "1h", "4h", "1d")
+TIMEFRAMES = tuple(
+    value.strip()
+    for value in os.getenv("ARCHIVE_TIMEFRAMES", ",".join(DEFAULT_TIMEFRAMES)).split(",")
+    if value.strip()
+)
 LIMIT = 1000
 REQUEST_PAUSE = 0.35
 TIMEOUT = 25
 
-if DAYS < 7 or DAYS > 365:
-    raise SystemExit("ERROR: ARCHIVE_DAYS turi būti tarp 7 ir 365.")
+if DAYS < 1 or DAYS > 365:
+    raise SystemExit("ERROR: ARCHIVE_DAYS turi būti tarp 1 ir 365.")
+if not TIMEFRAMES or any(timeframe not in INTERVALS for timeframe in TIMEFRAMES):
+    raise SystemExit(
+        "ERROR: ARCHIVE_TIMEFRAMES turi būti sąrašas iš: "
+        + ", ".join(INTERVALS)
+    )
 
 if ARCHIVE.resolve() == ACTIVE_DB.resolve():
     raise SystemExit("SAFETY ERROR: archyvas negali būti aktyvi boto DB.")
@@ -202,6 +214,27 @@ def save_instruments(con, instruments):
 
 def archive_symbol(con, symbol, timeframe, interval, start_ms, now_ms):
     inserted = 0
+    interval_ms = INTERVALS[timeframe][1]
+    first_open = ((start_ms + interval_ms - 1) // interval_ms) * interval_ms
+    last_open = ((now_ms - interval_ms) // interval_ms) * interval_ms
+    if first_open > last_open:
+        return 0
+
+    cached_opens = con.execute("""
+        SELECT open_time_ms FROM candles
+        WHERE symbol=? AND timeframe=?
+          AND open_time_ms BETWEEN ? AND ?
+        ORDER BY open_time_ms
+    """, (symbol, timeframe, first_open, last_open)).fetchall()
+    missing_open = first_open
+    for (open_time,) in cached_opens:
+        if open_time != missing_open:
+            break
+        missing_open += interval_ms
+    if missing_open > last_open:
+        return 0
+
+    start_ms = missing_open
     end_cursor = now_ms
     previous_min = None
 
@@ -314,7 +347,8 @@ def main():
         symbols = [x["symbol"] for x in instruments]
         print("Active USDT perpetual symbols:", len(symbols))
 
-        for timeframe, (interval, _) in INTERVALS.items():
+        for timeframe in TIMEFRAMES:
+            interval, _ = INTERVALS[timeframe]
             tf_inserted = 0
             print(f"\n===== TIMEFRAME {timeframe} =====")
 

@@ -1,0 +1,22 @@
+V5.10.7.5 — DIEGIMO KOMANDA
+============================
+
+1. Perkelk `V5_10_7_5_ENTRY_GUARD_PATCH.zip` į `~/Downloads`.
+2. Terminale paleisk vieną eilutę:
+
+D="$HOME/Downloads"; ZIP=""; while IFS= read -r -d '' f; do if unzip -tq "$f" >/dev/null 2>&1 && unzip -Z1 "$f" | grep -Fxq 'V5_10_7_5_ENTRY_GUARD_PATCH/install_v51075.sh' && unzip -Z1 "$f" | grep -Fxq 'V5_10_7_5_ENTRY_GUARD_PATCH/VERSION'; then ZIP="$f"; break; fi; done < <(find "$D" -maxdepth 2 -type f -iname 'V5_10_7_5_ENTRY_GUARD_PATCH*.zip*' -print0 2>/dev/null); SCRIPT="$D/install_v51075.sh"; RC=1; if [ -n "$ZIP" ] && unzip -p "$ZIP" V5_10_7_5_ENTRY_GUARD_PATCH/install_v51075.sh > "$SCRIPT" && bash -n "$SCRIPT"; then echo "PAKETAS=$ZIP"; if bash "$SCRIPT" "$ZIP"; then RC=0; else RC=$?; fi; else echo "KLAIDA: nerastas ZIP arba diegimo skriptas nepraėjo bash -n"; fi; printf '\nV5.10.7.5 diegimo rezultatas: %s. Terminalas lieka atidarytas.\n' "$RC"
+
+DIEGIKLIS
+--------
+- Prieš keitimą patikrina ZIP CRC, dabartinį `current` ir V5.10.7.4 versiją.
+- Jei `autotrading.service` aktyvus, sustabdo jį, sukuria V5.10.7.5 kopiją,
+  pakeičia boto failą, perjungia `current` ir paleidžia servisą iš naujo.
+- Jei servisas neveikė, diegiklis jo nepaleidžia.
+- `.env` ir DB nekeičia. Ankstesnė versija lieka diske.
+- Jei nauja versija nepasileidžia, diegiklis grąžina `current` į V5.10.7.4.
+
+ROLLBACK
+--------
+Jei diegimas pavyko, grąžinti V5.10.7.4 galima taip:
+
+  bash "$HOME/autotrading/version/v5.10.7.5/rollback_v51075.sh"

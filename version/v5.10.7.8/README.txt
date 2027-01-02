@@ -1,0 +1,29 @@
+V5.10.7.8 — HULL + AlphaTrend in the shared main PAPER portfolio
+
+- Routes confirmed 5m and 15m HULL + AlphaTrend signals into the normal main
+  PAPER account; no HULL exchange orders are submitted.
+- Migrates open HULL Forward PAPER positions into the main PAPER state before
+  HULL monitor threads start. The migration is preflighted and idempotent;
+  source rows are marked MIGRATED_TO_MAIN only after the main database commits.
+- Keeps HULL-specific stops, targets, 15m TP120 partial closes, trailing, and
+  timeouts while sharing main-wallet capacity, cash, Bybit sizing, liquidation,
+  and portfolio-risk checks.
+- HULL 15m moves the fee-adjusted stop to breakeven at the configurable margin
+  ROI threshold (default 35%; about a 3.5% favorable price move at 10x), before
+  the 120% ROI partial take-profit. It also checks recorded favorable price
+  extremes so already-open positions can activate the stop after an upgrade.
+- Stores HULL signals and candles in the main PAPER database. HULL positions
+  are identified in the normal active/closed trade tables and use the main
+  trade chart for entry, SL, TP, and liquidation levels.
+- Removes the separate HULL Forward position dashboard/API surface. HULL
+  controls remain editable from the Markets settings page.
+- HULL 5m / 15m can scan every verified Bybit USDT perpetual market (`0`
+  symbol limit), ranked by turnover with open HULL positions first. Sweeps
+  align to closed candles, stagger 15m after 5m, and retain signal freshness
+  and existing PAPER risk limits.
+- A 15m HULL max-hold setting of `0` disables only the time-stop; SL, TP,
+  trailing, liquidation checks, and portfolio risk caps remain active.
+- Partial TP proceeds, fees, and realized P/L are aggregated into the final
+  main PAPER trade record without double-crediting the wallet.
+- Preserves the existing main PAPER database and Forward database paths.
+  Installation remains PAPER-only; no live exchange orders are submitted.

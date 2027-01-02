@@ -1255,6 +1255,54 @@ def strategies_api():
         return jsonify(ok=False, error=str(exc)), 500
 
 
+@app.route("/api/hull-paper")
+def hull_paper_api():
+    try:
+        data = strategy_forward.hull_paper_dashboard_data()
+        data["engine_running"] = bool(bot_status())
+        data["trading_paused"] = bool(PAUSE_FILE.exists())
+        return jsonify(ok=True, **data)
+    except Exception as exc:
+        app.logger.exception("HULL PAPER dashboard data failed")
+        return jsonify(ok=False, error=str(exc)), 500
+
+
+@app.route("/api/hull-paper/position/<int:position_id>/chart")
+def hull_paper_position_chart_api(position_id):
+    try:
+        chart = strategy_forward.hull_position_chart(position_id)
+        if chart is None:
+            return jsonify(ok=False, error="HULL PAPER pozicija nerasta."), 404
+        return jsonify(ok=True, **chart)
+    except Exception as exc:
+        app.logger.exception("HULL PAPER position chart failed")
+        return jsonify(ok=False, error=str(exc)), 500
+
+
+@app.route("/api/hull-paper/config", methods=["POST"])
+def hull_paper_config_api():
+    if bot_status() and not PAUSE_FILE.exists():
+        return jsonify(
+            ok=False,
+            error="Pauzuok naujus įėjimus prieš keičiant HULL nustatymus.",
+        ), 409
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not isinstance(payload.get("settings"), dict):
+        return jsonify(ok=False, error="Laukiamas HULL nustatymų objektas."), 400
+    try:
+        config = strategy_forward.update_hull_config(payload["settings"])
+        return jsonify(
+            ok=True,
+            config=config,
+            message="HULL PAPER nustatymai išsaugoti; naujų signalų parametrai taikomi nuo kito skenavimo.",
+        )
+    except ValueError as exc:
+        return jsonify(ok=False, error=str(exc)), 400
+    except Exception as exc:
+        app.logger.exception("HULL PAPER settings update failed")
+        return jsonify(ok=False, error=str(exc)), 500
+
+
 @app.route("/api/analysis/quality")
 def analysis_quality_api():
     try:
@@ -3695,6 +3743,16 @@ button{border:1px solid var(--line);border-radius:10px;padding:10px 15px;backgro
  <div class="actions" style="margin-top:12px"><button type="button" class="primary" id="saveSettings">Išsaugoti nustatymus</button><span id="settingsMessage" class="analysis-note" aria-live="polite"></span></div>
 </div>
 
+<div class="card tablecard" style="margin-bottom:12px">
+ <div class="cardhead"><div><div class="cardtitle">◈ Hull + AlphaTrend PAPER nustatymai</div>
+  <div class="analysis-note">Atskiri 5m ir 15m eksperimentiniai portfeliai; šie laukai nekeičia pagrindinio boto nustatymų ar kitų Forward strategijų.</div></div>
+  <span class="strategy-status waiting" id="hullConfigEngineState">Tik PAPER</span>
+ </div>
+ <div id="hullConfigFields"><div class="analysis-note">Kraunami HULL nustatymai…</div></div>
+ <div class="analysis-note" style="margin-top:10px">HMA / AlphaTrend ir įėjimo filtrai taikomi naujiems signalams. Stop ATR, dydžio ir portfelio ribos taikomos naujiems įėjimams; trailing ATR, laiko limitas, mokesčiai ir praslydimas gali paveikti atvirų HULL pozicijų valdymą nuo kitos žvakės. Pakeitimams būtina pristabdyti naujus įėjimus.</div>
+ <div class="actions" style="margin-top:12px"><button type="button" class="primary" id="saveHullConfig">Išsaugoti HULL nustatymus</button><span id="hullConfigMessage" class="analysis-note" aria-live="polite"></span></div>
+</div>
+
 <div class="card tablecard">
  <div class="cardhead"><div><div class="cardtitle">◈ Aktyvios prekybos valiutos</div>
  <div class="analysis-note">Pasirink, kurias Bybit USDT Linear Perpetual poras botas analizuos. Pakeitimus galima išsaugoti PAUZAVUS naujus įėjimus; paleidus botą jie bus pritaikyti.</div></div>
@@ -3721,8 +3779,28 @@ button{border:1px solid var(--line);border-radius:10px;padding:10px 15px;backgro
    </div>
    <span class="strategy-auto-pill" id="strategyAutoStatus">● AUTOMATINIS STEBĖJIMAS</span>
   </div>
+  <div class="analysis-note"><b>Pagrindinis PAPER botas:</b> nauji sandoriai naudoja esamą Legacy SL/TP valdymą; 3-stage BE + trailing naujiems įėjimams išjungtas. Išsaugotos senos pozicijos su 3-stage politika toliau valdomos pagal jų įrašytą politiką. HULL portfeliai žemiau yra atskiri.</div>
   <div class="analysis-note" id="strategyAutoMeta">Istorija perskaičiuojama automatiškai aptikus naujus įrašus, Forward PAPER atnaujinamas po kiekvienos apdorotos 15 min. žvakės, o puslapis pats atsinaujina.</div>
   <div class="strategy-kpis" id="strategyKpis"><div class="strategy-kpi"><small>Unikalios strategijos</small><b>—</b></div><div class="strategy-kpi"><small>Istorijos signalai</small><b>—</b></div><div class="strategy-kpi"><small>PAPER uždarytos pozicijos</small><b>—</b></div><div class="strategy-kpi"><small>Strategijų PAPER P/L</small><b>—</b></div><div class="strategy-kpi"><small>Pagrindinio boto sandoriai</small><b>—</b></div><div class="strategy-kpi"><small>Pagrindinio boto P/L</small><b>—</b></div></div>
+ </div>
+ <div class="card tablecard" id="hullPaperCard">
+  <div class="cardhead">
+   <div><div class="cardtitle">Hull + AlphaTrend · Forward PAPER</div>
+    <div class="analysis-note">Atskiri 5m ir 15m virtualūs portfeliai. Atviri sandoriai, jų pradiniai / aktyvūs SL, TP ir žvakių grafikai čia atvaizduojami atskirai nuo pagrindinio boto.</div>
+   </div>
+   <span class="strategy-status waiting" id="hullPaperUpdated">Kraunama…</span>
+  </div>
+  <div class="strategy-kpis" id="hullPaperKpis"><div class="strategy-kpi"><small>HULL 5m</small><b>—</b></div><div class="strategy-kpi"><small>HULL 15m</small><b>—</b></div></div>
+  <div class="analysis-note" id="hullPaperNotice">P/L naudoja paskutinės išsaugotos uždarytos žvakės kainą; tai nėra tiesioginė pozicijos kotiruotė.</div>
+  <div class="tablewrap" style="margin-top:10px"><table class="strategy-table">
+   <thead><tr><th>Intervalas</th><th>Rinka</th><th>Kryptis</th><th>Įėjimas</th><th>Pradinis SL</th><th>Aktyvus SL</th><th>TP</th><th>Paskutinė žvakė</th><th>Net P/L</th><th>Grafikas</th></tr></thead>
+   <tbody id="hullOpenPositions"><tr><td colspan="10">Kraunamos pozicijos…</td></tr></tbody>
+  </table></div>
+  <div id="hullChartPanel" style="display:none;margin-top:14px">
+   <div class="cardhead"><div><div class="cardtitle" id="hullChartTitle">HULL pozicijos grafikas</div><div class="analysis-note" id="hullChartMeta"></div></div><button type="button" id="closeHullChart">Uždaryti grafiką</button></div>
+   <div id="hullPositionChart" style="width:100%;height:320px"></div>
+   <div class="analysis-note" id="hullChartLegend">ENTRY · pradinis SL · aktyvus SL · TP</div>
+  </div>
  </div>
  <div id="strategyVersionGroups"><div class="card tablecard"><div class="analysis-note">Kraunama versijų ir strategijų testų istorija…</div></div></div>
 </section>
@@ -4830,6 +4908,210 @@ function strategyStatus(row){
  const cls=state==='GYVA LOGIKA'?'active':state==='TESTUOJAMA'?'testing':state==='PAUZUOTA'?'paused':'waiting';
  return `<span class="strategy-status ${cls}">${strategyEsc(state)}</span>`;
 }
+const hullSettingGroups=[
+ {title:'Bendri indikatoriai ir HULL 5m',fields:[
+  {key:'hull_hma_length',label:'HMA ilgis',min:2,max:200,step:1},
+  {key:'hull_hma_multiplier',label:'HMA daugiklis',min:0.1,max:5,step:0.1},
+  {key:'hull_alpha_multiplier',label:'AlphaTrend ATR daugiklis',min:0.1,max:5,step:0.1},
+  {key:'hull_alpha_period',label:'AlphaTrend periodas',min:2,max:300,step:1},
+  {key:'hull_5m_symbol_limit',label:'5m rinkų limitas',min:1,max:100,step:1},
+  {key:'hull_5m_poll_seconds',label:'5m skenavimas, sekundės',min:20,max:600,step:5},
+  {key:'hull_5m_max_entry_delay_seconds',label:'5m signalo galiojimas, sekundės',min:30,max:600,step:5},
+  {key:'hull_5m_max_entry_gap_atr',label:'5m maks. įėjimo nuokrypis, ATR',min:0.05,max:2,step:0.05},
+  {key:'hull_5m_require_mtf_alignment',label:'Reikalauti 15m / 1h / 4h sutapimo',type:'checkbox'},
+  {key:'hull_5m_target_r',label:'5m TP, R',min:0.25,max:10,step:0.25},
+  {key:'hull_5m_margin_pct',label:'5m MARGIN, % equity',min:0.1,max:25,step:0.1},
+  {key:'hull_5m_leverage',label:'5m svertas',min:1,max:10,step:0.5},
+  {key:'hull_5m_max_hold_hours',label:'5m maks. laikymo laikas, val.',min:0.25,max:168,step:0.25}
+ ]},
+ {title:'HULL 15m TP ir pozicijos dydis',fields:[
+  {key:'hull_15m_symbol_limit',label:'15m rinkų limitas',min:1,max:100,step:1},
+  {key:'hull_15m_poll_seconds',label:'15m skenavimas, sekundės',min:30,max:600,step:5},
+  {key:'hull_15m_max_entry_delay_seconds',label:'15m signalo galiojimas, sekundės',min:30,max:900,step:5},
+  {key:'hull_15m_tp_roi_pct',label:'TP, neto ROI nuo MARGIN, %',min:20,max:1000,step:5},
+  {key:'hull_15m_tp_fraction',label:'Uždaryti TP dalį, 0.05–0.95',min:0.05,max:0.95,step:0.05},
+  {key:'hull_15m_margin_pct',label:'15m MARGIN, % equity',min:0.1,max:25,step:0.1},
+  {key:'hull_15m_leverage',label:'15m svertas',min:1,max:10,step:0.5},
+  {key:'hull_15m_max_hold_hours',label:'15m maks. laikymo laikas, val.',min:0.25,max:168,step:0.25}
+ ]},
+ {title:'Bendra abiejų HULL portfelių rizika',fields:[
+  {key:'hull_stop_atr',label:'Pradinis SL, ATR',min:0.2,max:10,step:0.1},
+  {key:'hull_post_tp_trail_atr',label:'TP aktyvavus: trailing, ATR',min:0.2,max:10,step:0.1},
+  {key:'hull_max_stop_price_pct',label:'Maks. stop plotis nuo kainos, %',min:0.1,max:20,step:0.1},
+  {key:'hull_max_open_positions',label:'Maks. atvirų pozicijų portfelyje',min:1,max:20,step:1},
+  {key:'hull_max_total_margin_pct',label:'Maks. bendra rezervuota MARGIN, % equity',min:0.1,max:50,step:0.1},
+  {key:'hull_fee_rate',label:'Taker mokestis, dalis',min:0,max:0.01,step:0.00005},
+  {key:'hull_slippage',label:'Praslydimas, dalis',min:0,max:0.01,step:0.00005},
+  {key:'hull_cooldown_minutes',label:'Po uždarymo pauzė, minutės',min:0,max:1440,step:5}
+ ]}
+];
+let hullSettingsDirty=false,hullPositionChart=null,hullChartResizeObserver=null;
+function renderHullSettingFields(settings){
+ const host=document.getElementById('hullConfigFields');if(!host)return;
+ host.innerHTML=hullSettingGroups.map(group=>`<div style="border:1px solid var(--line);border-radius:10px;padding:12px;margin-top:10px">
+  <h4 style="margin:0 0 10px">${strategyEsc(group.title)}</h4>
+  <div class="market-grid" style="grid-template-columns:repeat(auto-fit,minmax(190px,1fr))">
+   ${group.fields.map(field=>{
+    const value=settings[field.key];
+    if(field.type==='checkbox')return `<label class="market-option" style="display:flex;align-items:center;gap:9px"><input id="hullCfg-${field.key}" type="checkbox" ${value?'checked':''}><span>${strategyEsc(field.label)}</span></label>`;
+    return `<label class="market-option" style="display:block"><small>${strategyEsc(field.label)}</small><input id="hullCfg-${field.key}" type="number" min="${field.min}" max="${field.max}" step="${field.step}" value="${strategyEsc(value)}" style="display:block;width:100%;margin-top:7px;padding:10px;border-radius:8px;background:#081321;border:1px solid var(--line);color:var(--text)"></label>`;
+   }).join('')}
+  </div>
+ </div>`).join('');
+ host.querySelectorAll('input').forEach(input=>input.addEventListener('input',()=>{hullSettingsDirty=true;}));
+}
+function updateHullConfigEngineState(data){
+ const state=document.getElementById('hullConfigEngineState');
+ const save=document.getElementById('saveHullConfig');
+ if(!state)return;
+ const running=Boolean(data.engine_running),paused=Boolean(data.trading_paused);
+ state.className=`strategy-status ${!running?'waiting':paused?'paused':'active'}`;
+ state.textContent=!running?'Variklis sustabdytas':paused?'Pauzuota · galima keisti':'Veikia · pirmiausia pauzuok';
+ if(save)save.disabled=running&&!paused;
+}
+function applyHullSettings(data){
+ updateHullConfigEngineState(data);
+ if(data.config?.settings&&!hullSettingsDirty)renderHullSettingFields(data.config.settings);
+}
+async function loadHullSettings(){
+ const message=document.getElementById('hullConfigMessage');
+ try{
+  const response=await fetch('/api/hull-paper',{cache:'no-store'}),data=await response.json();
+  if(!response.ok||data.ok!==true)throw new Error(data.error||`HTTP ${response.status}`);
+  applyHullSettings(data);
+  if(message&&!hullSettingsDirty)message.textContent='';
+ }catch(error){
+  const host=document.getElementById('hullConfigFields');
+  if(host)host.innerHTML=`<div class="analysis-note">HULL nustatymai nepasiekiami: ${strategyEsc(error.message)}</div>`;
+ }
+}
+function hullSettingsPayload(){
+ const settings={};
+ hullSettingGroups.forEach(group=>group.fields.forEach(field=>{
+  const input=document.getElementById(`hullCfg-${field.key}`);
+  if(!input)return;
+  settings[field.key]=field.type==='checkbox'?input.checked:Number(input.value);
+ }));
+ return settings;
+}
+document.getElementById('saveHullConfig')?.addEventListener('click',async()=>{
+ const button=document.getElementById('saveHullConfig'),message=document.getElementById('hullConfigMessage');
+ button.disabled=true;message.textContent='Saugoma…';
+ try{
+  const response=await fetch('/api/hull-paper/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({settings:hullSettingsPayload()})});
+  const data=await response.json();
+  if(!response.ok||data.ok!==true)throw new Error(data.error||`HTTP ${response.status}`);
+  hullSettingsDirty=false;renderHullSettingFields(data.config.settings);
+  message.textContent=data.message||'Nustatymai išsaugoti.';
+  await loadHullPaperPanel(false);
+ }catch(error){
+  message.textContent=error.message;
+ }finally{
+  button.disabled=false;
+  const response=await fetch('/api/hull-paper',{cache:'no-store'}).catch(()=>null);
+  if(response){const data=await response.json().catch(()=>null);if(data?.ok)updateHullConfigEngineState(data);}
+ }
+});
+function hullPositionRow(position){
+ const target=position.target===null?'—':`${strategyNum(position.target,8)}${position.tp_activated?' · TP pasiektas':''}`;
+ const pnl=position.net_pnl===null?'—':strategyPnl(position.net_pnl);
+ const pClass=position.net_pnl===null?'':Number(position.net_pnl)>=0?'green':'red';
+ return `<tr><td>${strategyEsc(position.timeframe)}</td><td><b>${strategyEsc(position.symbol)}</b></td><td>${strategyEsc(position.direction)}</td>
+  <td>${strategyNum(position.entry_price,8)}</td><td>${strategyNum(position.initial_stop,8)}</td><td>${strategyNum(position.active_stop,8)}</td>
+  <td>${target}</td><td>${strategyEsc(strategyDate(position.last_candle_ts))}</td><td class="${pClass}">${pnl}</td>
+  <td><button type="button" data-hull-chart="${position.id}">TP / SL grafikas</button></td></tr>`;
+}
+async function loadHullPaperPanel(loadConfig=false){
+ const body=document.getElementById('hullOpenPositions');if(!body)return;
+ try{
+  const response=await fetch('/api/hull-paper',{cache:'no-store'}),data=await response.json();
+  if(!response.ok||data.ok!==true)throw new Error(data.error||`HTTP ${response.status}`);
+  if(loadConfig)applyHullSettings(data);
+  const strategies=Array.isArray(data.strategies)?data.strategies:[];
+  const kpis=document.getElementById('hullPaperKpis');
+  if(kpis){
+   kpis.style.gridTemplateColumns='repeat(auto-fit,minmax(150px,1fr))';
+   kpis.innerHTML=strategies.flatMap(row=>[
+    [`${row.timeframe} · ${row.enabled?'ĮJUNGTA':'PAUZUOTA'}`,`${row.open_count} atvira · ${row.closed} uždaryta`],
+    [`${row.timeframe} · Equity`,`${strategyNum(row.equity_with_unrealized,2)} USDT`],
+    [`${row.timeframe} · naujo įėjimo dydis`,`${strategyNum(row.configured_margin_usdt,2)} / ${strategyNum(row.configured_nominal_usdt,2)} USDT · ${strategyNum(row.configured_leverage,1)}x`],
+    [`${row.timeframe} · rezervuota MARGIN`,`${strategyNum(row.margin_used,2)} USDT`],
+    [`${row.timeframe} · realizuotas P/L`,strategyPnl(row.realized_pnl)],
+    [`${row.timeframe} · nerealizuotas P/L`,strategyPnl(row.unrealized_pnl)],
+    [`${row.timeframe} · WR / PF`,`${row.win_rate_pct===null?'—':strategyMetric(row.win_rate_pct,1,'%')} / ${strategyPf(row.profit_factor)}`]
+   ]).map(([label,value])=>`<div class="strategy-kpi"><small>${strategyEsc(label)}</small><b>${strategyEsc(value)}</b></div>`).join('');
+  }
+  const positions=strategies.flatMap(row=>row.positions||[]).sort((a,b)=>String(b.entry_ts).localeCompare(String(a.entry_ts)));
+  body.innerHTML=positions.map(hullPositionRow).join('')||'<tr><td colspan="10">Atvirų HULL PAPER pozicijų nėra.</td></tr>';
+  const updated=document.getElementById('hullPaperUpdated');
+  if(updated){updated.className='strategy-status active';updated.textContent=`Atnaujinta ${new Date().toLocaleTimeString('lt-LT')}`;}
+  const notice=document.getElementById('hullPaperNotice');
+  if(notice){
+   const positionCount=positions.length;
+   notice.textContent=`Atviros HULL pozicijos: ${positionCount} · paskutinės uždarytos žvakės kaina; ne tiesioginė kotiruotė. Pagrindinio boto portfelis ir jo P/L čia neįtraukti.`;
+  }
+ }catch(error){
+  body.innerHTML=`<tr><td colspan="10">HULL PAPER duomenų klaida: ${strategyEsc(error.message)}</td></tr>`;
+  const updated=document.getElementById('hullPaperUpdated');
+  if(updated){updated.className='strategy-status waiting';updated.textContent='Duomenų klaida';}
+ }
+}
+async function showHullPositionChart(positionId){
+ const panel=document.getElementById('hullChartPanel'),host=document.getElementById('hullPositionChart');
+ panel.style.display='block';host.innerHTML='<div class="analysis-note">Kraunamos HULL žvakės ir TP / SL lygiai…</div>';
+ if(hullPositionChart){hullPositionChart.remove();hullPositionChart=null;}
+ if(hullChartResizeObserver){hullChartResizeObserver.disconnect();hullChartResizeObserver=null;}
+ try{
+  if(!window.LightweightCharts)throw new Error('Grafikų biblioteka nepasiekiama.');
+  const response=await fetch(`/api/hull-paper/position/${encodeURIComponent(positionId)}/chart`,{cache:'no-store'}),data=await response.json();
+  if(!response.ok||data.ok!==true)throw new Error(data.error||`HTTP ${response.status}`);
+  if(!data.candles?.length)throw new Error('Šiai HULL pozicijai nerasta išsaugotų žvakių.');
+  host.innerHTML='';
+  const chart=LightweightCharts.createChart(host,{width:host.clientWidth,height:320,
+   layout:{background:{color:'#101e30'},textColor:'#91a2b9'},
+   grid:{vertLines:{color:'#1e2d40'},horzLines:{color:'#1e2d40'}},
+   rightPriceScale:{borderColor:'#25364d'},
+   timeScale:{visible:true,borderColor:'#25364d',timeVisible:true,secondsVisible:false},
+   crosshair:{mode:0},handleScroll:{mouseWheel:true,pressedMouseMove:true,horzTouchDrag:true},
+   handleScale:{mouseWheel:true,pinch:true,axisPressedMouseMove:true}});
+  const abs=Math.abs(Number(data.entry_price)),precision=abs>=1000?2:abs>=100?3:abs>=1?5:abs>=0.01?8:10;
+  const series=chart.addCandlestickSeries({upColor:'#00c98b',downColor:'#ff5d73',borderUpColor:'#00c98b',borderDownColor:'#ff5d73',wickUpColor:'#00c98b',wickDownColor:'#ff5d73',priceFormat:{type:'price',precision,minMove:Math.pow(10,-precision)}});
+  series.setData(data.candles);
+  const levels=[
+   [data.entry_price,'#25c99a',`ENTRY ${strategyNum(data.entry_price,precision)}`,2],
+   [data.initial_stop,'#f1ad4f',`Pradinis SL ${strategyNum(data.initial_stop,precision)}`,2],
+   [data.active_stop,'#ff6178',`Aktyvus SL ${strategyNum(data.active_stop,precision)}`,0],
+   [data.target,'#b38bff',`${data.tp_activated?'TP (pasiektas)':'TP'} ${strategyNum(data.target,precision)}`,2]
+  ];
+  levels.forEach(([price,color,title,lineStyle])=>{
+   if(Number.isFinite(Number(price))&&Number(price)>0)series.createPriceLine({price:Number(price),color,lineWidth:2,lineStyle,axisLabelVisible:true,title});
+  });
+  const markers=(data.events||[]).flatMap(event=>{
+   const time=Math.floor(Date.parse(event.ts)/1000),price=Number(event.price);
+   if(!Number.isFinite(time))return [];
+   const isEntry=event.event==='OPENED',isTp=String(event.event).includes('TP'),isClose=event.event==='CLOSED';
+   const color=isEntry?'#25c99a':isTp?'#b38bff':isClose?'#ff6178':'#f1ad4f';
+   const shape=isEntry?(data.direction==='LONG'?'arrowUp':'arrowDown'):isClose?(data.direction==='LONG'?'arrowDown':'arrowUp'):'circle';
+   return [{time,position:data.direction==='LONG'?'belowBar':'aboveBar',color,shape,text:`${event.event}${Number.isFinite(price)?` ${strategyNum(price,precision)}`:''}`}];
+  }).sort((a,b)=>a.time-b.time);
+  if(markers.length)series.setMarkers(markers);
+  chart.timeScale().fitContent();hullPositionChart=chart;
+  hullChartResizeObserver=new ResizeObserver(()=>chart.applyOptions({width:host.clientWidth}));
+  hullChartResizeObserver.observe(host);
+  document.getElementById('hullChartTitle').textContent=`${data.symbol} ${data.direction} · HULL ${data.timeframe} PAPER`;
+  document.getElementById('hullChartMeta').textContent=`Įėjimas ${strategyDate(data.entry_ts)} · ENTRY ${strategyNum(data.entry_price,precision)} · pradinis SL ${strategyNum(data.initial_stop,precision)} · aktyvus SL ${strategyNum(data.active_stop,precision)} · ${data.target===null?'TP lygis nebeišsaugotas':`TP ${strategyNum(data.target,precision)}`}`;
+ }catch(error){
+  host.innerHTML=`<div class="analysis-note">Grafiko klaida: ${strategyEsc(error.message)}</div>`;
+ }
+}
+document.getElementById('hullOpenPositions')?.addEventListener('click',event=>{
+ const button=event.target.closest('[data-hull-chart]');if(button)showHullPositionChart(button.dataset.hullChart);
+});
+document.getElementById('closeHullChart')?.addEventListener('click',()=>{
+ if(hullPositionChart){hullPositionChart.remove();hullPositionChart=null;}
+ if(hullChartResizeObserver){hullChartResizeObserver.disconnect();hullChartResizeObserver=null;}
+ document.getElementById('hullChartPanel').style.display='none';
+});
 async function loadStrategies(){
  const host=document.getElementById('strategyVersionGroups');if(!host)return;
  const openDetails=new Set([...host.querySelectorAll('details[data-strategy-details][open]')].map(x=>x.dataset.strategyDetails));
@@ -5249,7 +5531,8 @@ document.querySelectorAll('.nav[data-page]').forEach(n=>n.addEventListener('clic
  n.classList.add('active');document.getElementById(n.dataset.page).classList.add('active');
  if(n.dataset.page==='dashboardView'){if(marketChart) marketChart.timeScale().fitContent();loadLiveLensDashboard();}
  if(n.dataset.page==='aiSettingsView') loadAISettings();
- if(n.dataset.page==='strategiesView') loadStrategies();
+ if(n.dataset.page==='strategiesView'){loadStrategies();loadHullPaperPanel(true);}
+ if(n.dataset.page==='marketsView') loadHullSettings();
  if(n.dataset.page==='analysisView') loadAnalysisPage();
  if(n.dataset.page==='monitoringView') loadMonitoring();
 }));
@@ -5316,7 +5599,7 @@ document.getElementById('saveAISettings').onclick=async()=>{
 };
 document.querySelectorAll('[data-equity-range]').forEach(btn=>btn.addEventListener('click',()=>loadEquityRange(btn.dataset.equityRange)));
 initCharts();startBybitWebSocket();loadEquityRange('ALL');loadMarketConfig().then(()=>loadMarket());loadAISettings();refresh();loadLiveLensDashboard();setInterval(refresh,3000);
-setInterval(()=>{const active=document.querySelector('.page.active');if(active?.id==='strategiesView')loadStrategies();else if(active?.id==='analysisView')loadAnalysisPage();else if(active?.id==='dashboardView')loadLiveLensDashboard();else if(active?.id==='monitoringView')loadMonitoring();},15000);
+setInterval(()=>{const active=document.querySelector('.page.active');if(active?.id==='strategiesView'){loadStrategies();loadHullPaperPanel(false);}else if(active?.id==='analysisView')loadAnalysisPage();else if(active?.id==='dashboardView')loadLiveLensDashboard();else if(active?.id==='monitoringView')loadMonitoring();},15000);
 
 // Grafana-style panel layout: drag by the ⠿ handle, resize from bottom-right.
 // Layout is saved locally in this browser and can be reset from the toolbar.

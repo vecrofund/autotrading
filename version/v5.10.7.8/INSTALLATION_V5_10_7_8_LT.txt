@@ -1,0 +1,28 @@
+V5.10.7.8 DIEGIMAS
+
+HULL + AlphaTrend 5m / 15m signalai atidaro pozicijas pagrindiniame bendrame
+PAPER portfelyje. Prieš paleidžiant HULL stebėtojus, atviros Forward PAPER
+HULL pozicijos patikrinamos ir vieną kartą perkeliamos į pagrindinio PAPER
+portfelio `state`. Šaltinio įrašai pažymimi `MIGRATED_TO_MAIN`; jų istorija
+nešalinama. Jei pagrindinis portfelis neatitinka pozicijų, kapitalo, talpos ar
+rizikos patikrų, paleidimas sustoja aiškia klaida, o migracija atšaukiama.
+
+Diegimas iš aktyvios V5.10.7.7 versijos:
+  bash install_v51078.sh
+
+Diegimo metu sustabdomas user servisas, `current` perjungiamas į v5.10.7.8 ir
+servisas paleidžiamas iš naujo. Jei paleidimas nepavyksta, diegimo skriptas
+grąžina ankstesnį `current` ir bando atkurti servisą.
+
+`DB_PATH`, `.env` ir esami duomenų bazių failai neperkeliami. HULL atviros
+pozicijos perkeliamos į pagrindinį PAPER portfelį, o ne į biržą. Live pavedimai
+nesiunčiami. HULL nustatymai lieka redaguojami „Markets“ puslapyje; aktyvios ir
+uždarytos HULL pozicijos rodomos įprastose pagrindinių PAPER sandorių lentelėse.
+
+Rankinis grąžinimas:
+  bash version/v5.10.7.8/rollback_v51078.sh
+
+Pastaba: grąžinus v5.10.7.7 po sėkmingos migracijos, naujasis kodas nebebus
+aktyvus, o v5.10.7.7 Forward HULL stebėtojai gali matyti tik seną
+`MIGRATED_TO_MAIN` pozicijų būseną. Nenaudokite rollback, jei tikimasi, kad
+v5.10.7.7 atkurs šias pozicijas į pagrindinį portfelį.

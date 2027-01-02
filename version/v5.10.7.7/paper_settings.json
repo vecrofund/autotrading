@@ -1,0 +1,6 @@
+{
+  "starting_capital": 400.0,
+  "margin_pct": 10.0,
+  "leverage": 10.0,
+  "max_open_positions": 20
+}

@@ -1,0 +1,22 @@
+V5.10.7.7 DIEGIMAS
+
+Versija prideda atskirą HULL + AlphaTrend 5m / 15m PAPER skydelį, žvakių
+grafikus su ENTRY / pradiniu SL / aktyviu SL / TP ir validuojamus HULL
+nustatymus. Pagrindinio PAPER boto nauji įėjimai naudoja Legacy išėjimų
+valdymą; 3-stage politika naujiems įėjimams išjungta. Senos pozicijos lieka
+valdomos pagal jų duomenų bazėje išsaugotą politiką.
+HULL skydelio ir grafikų užklausos naudoja tik skaitymo DB jungtį ir nelaukia
+bendro LENS / Forward analizės užrakto.
+
+Diegimas:
+  bash install_v51077.sh
+
+Skriptas patikrina paruoštą versijos katalogą, sustabdo aktyvų user servisą,
+perjungia `current` symlink ir paleidžia servisą iš naujos versijos. Jei
+paleidimas nepavyksta, grąžinamas ankstesnis katalogas ir servisas.
+
+`DB_PATH`, `.env`, HULL PAPER sąskaitos ir jų istorija nekeičiami. Sistema
+lieka PAPER režime; live pavedimai nesiunčiami.
+
+Rankinis grąžinimas:
+  bash version/v5.10.7.7/rollback_v51077.sh

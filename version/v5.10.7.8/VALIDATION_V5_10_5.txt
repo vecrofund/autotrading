@@ -1,0 +1,13 @@
+Validation performed:
+- Python compile: PASS
+- Inline JavaScript syntax: PASS
+- Monthly ROI card label is exactly "Mėnesio ROI": PASS
+- Monthly ROI card contains only label and percentage value: PASS
+- Display reads monthly_trade_roi_sum_pct: PASS
+- Obsolete monthly ROI count / diagnostic secondary label removed from card: PASS
+- Monthly individual trade ROI sum continues to include closed trades in current local calendar month: PASS
+- Trading engine and SQLite schema unchanged: PASS
+
+Environment limitation:
+- Flask is not installed in the packaging sandbox, so browser / Flask route E2E rendering was not run.
+- No Bybit API requests or trading orders were sent.

@@ -892,7 +892,7 @@ class V5107RegressionTests(unittest.TestCase):
                                   "quality_score":80.0,"quality_grade":"B","lens_passes":4}))
                 decision = {"action":"BUY","confidence":0.9,"rationale":"test"}
                 result = bot.open_position(
-                    con, "BTCUSDT", "LONG", 100.0, SimpleNamespace(open_time=12345), decision,
+                    con, "BTCUSDT", "LONG", 100.0, SimpleNamespace(open_time=12345, atr=2.0), decision,
                     entry_context={"indicators":{"rsi":55.0},"timeframes":{},"lens_reviews":[]}
                 )
             self.assertFalse(result)

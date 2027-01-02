@@ -20,6 +20,8 @@ class DashboardBuildVersionTests(unittest.TestCase):
         html = response.get_data(as_text=True)
         self.assertIn(f"BUILD&nbsp; {dashboard.APP_BUILD_VERSION}", html)
         self.assertNotIn("BUILD&nbsp; V5.10.6", html)
+        self.assertIn("Hull + AlphaTrend · Forward PAPER", html)
+        self.assertIn("3-stage BE + trailing naujiems įėjimams išjungtas", html)
         self.assertIn("no-store", response.headers.get("Cache-Control", ""))
 
     def test_build_info_api_matches_active_directory(self):
@@ -153,6 +155,45 @@ class DashboardBuildVersionTests(unittest.TestCase):
             self.assertEqual(dashboard._ticker_mark_cache, old_mark)
             self.assertEqual(dashboard._ticker_cache_at, old_time)
 
+    def test_hull_paper_api_is_separate_and_reports_engine_state(self):
+        payload = {"strategies": [], "config": {"settings": {}, "enabled": {}}}
+        with patch.object(dashboard.strategy_forward, "hull_paper_dashboard_data", return_value=payload), \
+             patch.object(dashboard, "bot_status", return_value=True), \
+             patch.object(dashboard, "PAUSE_FILE", SimpleNamespace(exists=lambda: True)):
+            response = dashboard.app.test_client().get("/api/hull-paper")
+        self.assertEqual(response.status_code, 200)
+        result = response.get_json()
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["engine_running"])
+        self.assertTrue(result["trading_paused"])
+        self.assertEqual(result["strategies"], [])
+
+    def test_hull_config_api_requires_pause_and_validates_settings(self):
+        client = dashboard.app.test_client()
+        with patch.object(dashboard, "bot_status", return_value=True), \
+             patch.object(dashboard, "PAUSE_FILE", SimpleNamespace(exists=lambda: False)):
+            blocked = client.post("/api/hull-paper/config", json={"settings": {"hull_5m_target_r": 1.5}})
+        self.assertEqual(blocked.status_code, 409)
+
+        with patch.object(dashboard, "bot_status", return_value=False), \
+             patch.object(dashboard.strategy_forward, "update_hull_config",
+                          return_value={"settings": {"hull_5m_target_r": 1.5}, "enabled": {}}) as update:
+            saved = client.post("/api/hull-paper/config", json={"settings": {"hull_5m_target_r": 1.5}})
+        self.assertEqual(saved.status_code, 200)
+        self.assertTrue(saved.get_json()["ok"])
+        update.assert_called_once_with({"hull_5m_target_r": 1.5})
+
+        with patch.object(dashboard, "bot_status", return_value=False), \
+             patch.object(dashboard.strategy_forward, "update_hull_config", side_effect=ValueError("invalid")):
+            invalid = client.post("/api/hull-paper/config", json={"settings": {"hull_5m_target_r": -1}})
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(invalid.get_json()["error"], "invalid")
+
+    def test_hull_position_chart_endpoint_does_not_cross_into_main_positions(self):
+        with patch.object(dashboard.strategy_forward, "hull_position_chart", return_value=None):
+            missing = dashboard.app.test_client().get("/api/hull-paper/position/90001/chart")
+        self.assertEqual(missing.status_code, 404)
+        self.assertFalse(missing.get_json()["ok"])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,43 @@
+V5.10.7.2 – DASHBOARD VERSION DISPLAY FIX
+==========================================
+
+Implemented:
+- Removed the hardcoded "BUILD V5.10.6" sidebar label.
+- Dashboard now resolves build label from the running version directory name.
+  Example: .../version/v5.10.7.2 -> BUILD V5.10.7.2.
+- VERSION file is checked for mismatch; active directory name remains the
+  display source of truth as requested.
+- Added GET /api/build-info to expose the running dashboard's build_version,
+  version_directory and VERSION file content.
+- Root page and build-info endpoint return no-store/no-cache headers so stale
+  labels are not retained by the browser.
+- Installer now copies dashboard.py and accepts only active v5.10.7.1 as base.
+- New deployment target: ~/autotrading/version/v5.10.7.2.
+- Previous V5.10.7.1 is preserved and rollback script is included.
+
+Validation performed in this environment:
+- Python compile: dashboard and all included runtime/test modules PASS.
+- Existing V5.10.7.1 regression suite: 41/41 PASS.
+- Dynamic version resolver tests: 4/4 PASS.
+- Jinja render test: displays BUILD V5.10.7.2; old BUILD V5.10.6 label absent.
+- Build-info route source and payload fields checked statically.
+- Installer bash -n: PASS.
+- Rollback bash -n: PASS.
+- Archive test after packaging: PASS.
+
+Not executed here:
+- Flask test_client suite, because Flask is not installed in this analysis runtime.
+  The installer runs test_dashboard_version.py inside the user's existing .venv,
+  which is the same environment used by the running dashboard.
+- Live systemd restart, browser refresh, or Bybit API calls.
+- User's machine was not modified.
+
+Post-install verification:
+  curl -fsS http://127.0.0.1:8765/api/build-info
+
+Expected:
+  {"ok":true,"build_version":"V5.10.7.2",
+   "version_directory":"v5.10.7.2","version_file":"5.10.7.2"}
+
+Then hard-refresh the dashboard (Ctrl+Shift+R). Sidebar should show:
+  BUILD V5.10.7.2
